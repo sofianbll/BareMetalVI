@@ -905,6 +905,9 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -959,6 +962,9 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -1020,6 +1026,9 @@ pub(super) fn try_dispatch_mesh(
     }
     let records = u64::from(n);
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if !l.targets_ready {
             for _ in 0..n {
                 glue::refuse_mesh(MeshRefusal::NoPipeline, record.is_some());
@@ -1104,6 +1113,9 @@ enum FastGraphics {
 }
 
 fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics {
+    if super::ambient::needs_lock(l.pipeline) {
+        return FastGraphics::Miss;
+    }
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
         return FastGraphics::Dropped;
@@ -1329,6 +1341,9 @@ pub(super) fn try_indirect_dispatch(
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
         }
@@ -1554,6 +1569,38 @@ mod tests {
         glue::install_test_render_pipeline(gfx_key, gfx_pso);
 
         (pso_key, gfx_key)
+    }
+
+    #[test]
+    fn ambient_list_local_records_only_dispatches_without_a_role_while_title_is_held() {
+        use super::super::ambient;
+        let Some(_) = glue::with_title(|_| ()) else { return };
+        let dxil = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-metal/tests/affine.dxil")).unwrap();
+        let plain = crate::pipeline::test_compute(b"plain test shader");
+        let code = b"test shader with an ambient role";
+        ambient::TEST_ROLE.set(Some((code, ambient::Role::Resolve)));
+        let role = crate::pipeline::test_compute(code);
+        ambient::TEST_ROLE.set(None);
+        let list = crate::list::new_for_native_test();
+        for (pipeline, expected) in [(plain, true), (role, false)] {
+            glue::install_compute_pipeline(pipeline as usize, &dxil, [64, 1, 1]).unwrap();
+            glue::set_pipeline(list, pipeline);
+            let key = list as usize;
+            run_while_title_held(move || {
+                ambient::TEST_ON.set(true);
+                ambient::TEST_LIST_LOCAL.set(true);
+                assert!(ambient::on());
+                assert!(glue::fast_recording_allowed());
+                let len = || glue::with_plain_list_inner(key as This, |l| l.fast.cmds.len()).unwrap();
+                let before = len();
+                assert_eq!(try_dispatch(key as This, 1, 1, 1), expected);
+                assert_eq!(len() - before, usize::from(expected));
+            });
+        }
+        crate::list::free_for_native_test(list);
+        for pipeline in [plain, role] {
+            crate::object::slot::<extern "system" fn(This) -> u32>(pipeline, 0x10)(pipeline);
+        }
     }
 
     #[test]

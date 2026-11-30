@@ -314,6 +314,9 @@ pub(crate) fn on() -> bool {
 thread_local! {
     /// A test that exercises the stand-in through [`on`] sets this on its own thread.
     pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_LIST_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_ROLE: std::cell::Cell<Option<(&'static [u8], Role)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 const ALPHA_PROGRAM: &str = "0b922bb75dab88ed";
@@ -337,7 +340,35 @@ fn alpha() -> Option<f32> {
     })
 }
 
+/// `BAREMETAL_AMBIENT_LIST_LOCAL=1`: with ambient light on, draws and dispatches still record
+/// list-locally; only those of a pipeline with an ambient role take the title lock (#23).
+pub(super) fn list_local() -> bool {
+    #[cfg(test)]
+    if TEST_LIST_LOCAL.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("BAREMETAL_AMBIENT_LIST_LOCAL");
+        let on = value.as_deref() == Ok("1");
+        if !matches!(value, Err(std::env::VarError::NotPresent)) {
+            tracing::info!("BAREMETAL_AMBIENT_LIST_LOCAL={}", u8::from(on));
+        }
+        on
+    })
+}
+
+/// Whether a draw or dispatch of `pipeline` must be recorded under the title lock, where
+/// [`after`] appends its ambient pass. Pipelines without a role never get one.
+pub(super) fn needs_lock(pipeline: usize) -> bool {
+    on() && crate::pipeline::ambient_role(pipeline as crate::object::This).is_some()
+}
+
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
+    #[cfg(test)]
+    if let Some((shader, role)) = TEST_ROLE.get() && stage == "compute" && bytes == shader {
+        return Some(role);
+    }
     if stage == "compute" && hash == ALPHA_PROGRAM && let Some(scale) = alpha() {
         return Some(Role::Alpha(scale));
     }
