@@ -128,6 +128,9 @@ mod imp {
                 Err(e) => eprintln!("rt fallback: cannot write {}: {e}", path.display()),
             }
         }
+        drop(images);
+        // The GPU stop and the pipeline save of a fatal fault, bounded, before an exit that runs neither.
+        baremetal_loader::native::seh::run_fatal_hook();
         // Exit code 86: a missed function, not a crash. `_exit` skips atexit work other threads may be inside.
         unsafe extern "C" {
             fn _exit(code: i32) -> !;
@@ -167,6 +170,35 @@ mod imp {
 
     pub fn gpu_bridge() -> baremetal_gpu::object::Bridge {
         baremetal_hle::arm64::gpu_bridge()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// A missed function ends the process with code 86, and only after the GPU stop the app
+        /// installs for its other abnormal ends. Runs itself as a child: the path ends the process.
+        #[test]
+        fn a_missed_function_stops_the_gpu_before_it_exits_86() {
+            const CHILD: &str = "TEST_MISSED_FUNCTION";
+            if std::env::var_os(CHILD).is_some() {
+                baremetal_core::logging::init("info");
+                crate::stop_gpu_on_signals();
+                // SAFETY: with no runtime and no image attached the fallback reads no `Cpu`.
+                unsafe { super::unresolved(std::ptr::null_mut(), 0x1234) };
+                unreachable!("the fallback ends the process");
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "native_arch::imp::tests::a_missed_function_stops_the_gpu_before_it_exits_86"])
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env_remove("RUST_LOG")
+                .env_remove(baremetal_core::switches::LOG.name)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(86), "{stderr}");
+            assert!(stderr.contains("rt fallback: no lifted function at 0x1234"), "{stderr}");
+            assert!(stderr.contains("stopped the GPU's work"), "{stderr}");
+        }
     }
 }
 
