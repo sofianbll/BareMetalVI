@@ -232,9 +232,10 @@ fn stop_gpu_on_signals() {
     if unsafe { pthread_sigmask(SIG_BLOCK, &set, std::ptr::null_mut()) } != 0 {
         return;
     }
-    // A fatal fault of the title (its watchdog's, say) stops the GPU's work the same way.
+    // A fatal fault of the title (its watchdog's, say) stops the GPU's work the same way, and so
+    // does a function the arm64 host has no recompiled code for.
     baremetal_loader::native::seh::set_fatal_hook(|| {
-        tracing::warn!("stopping on a fatal fault: waking and draining the GPU's queued work first");
+        tracing::warn!("stopping on a fatal fault or a missed function: waking and draining the GPU's queued work first");
         baremetal_gpu::native::silent::flush();
         // The fault may come from host code holding a lock the drain needs: drain on another
         // thread and wait at most 6 s for it (5 s of drain), so the exit cannot hang.

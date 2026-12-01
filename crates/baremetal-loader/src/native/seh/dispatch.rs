@@ -774,11 +774,13 @@ static FATAL_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// exception: after the title's filter has answered, before the exit it asks for or the abort
 /// that follows, and not when it resumes the title ([`after_filter`]). The app stops the GPU's
 /// work there, as it does on a signal, so a fatal fault does not leave the GPU's memory allocated.
+/// The arm64 host runs it too when a missed function ends the process ([`run_fatal_hook`]).
 pub fn set_fatal_hook(hook: fn()) {
     let _ = FATAL_HOOK.set(hook);
 }
 
-fn run_fatal_hook() {
+/// Runs the fatal hook ([`set_fatal_hook`]), once per process.
+pub fn run_fatal_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if let Some(hook) = FATAL_HOOK.get() {

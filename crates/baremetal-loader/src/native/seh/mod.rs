@@ -42,8 +42,8 @@ pub mod fault_stack;
 pub mod signal;
 
 pub use dispatch::{
-    Handler, add_vectored_handler, backtrace, raise_record, remove_vectored_handler, set_fatal_hook,
-    set_unhandled_filter,
+    Handler, add_vectored_handler, backtrace, raise_record, remove_vectored_handler, run_fatal_hook,
+    set_fatal_hook, set_unhandled_filter,
 };
 #[cfg(target_arch = "aarch64")]
 pub use dispatch::{
