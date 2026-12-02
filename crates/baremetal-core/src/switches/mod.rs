@@ -16,8 +16,10 @@
 use std::ffi::{OsStr, OsString};
 
 mod list;
+mod observability;
 
 pub use list::*;
+pub use observability::{ValueEvidence, log_supplied};
 
 /// The kind of value a switch takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,31 +109,46 @@ pub struct Switch {
     pub purpose: &'static str,
     /// A switch this one has no effect without.
     pub requires: Option<&'static str>,
+    observation_slot: usize,
 }
 
 impl Switch {
     /// [`std::env::var`] of this switch.
     pub fn var(&self) -> Result<String, std::env::VarError> {
-        std::env::var(self.name)
+        let value = std::env::var(self.name);
+        observability::read(self, observability::Read::Raw(value.as_deref().ok().map(OsStr::new)));
+        value
     }
 
     /// [`std::env::var_os`] of this switch: the raw value, or `None` when it is unset.
     pub fn var_os(&self) -> Option<OsString> {
-        std::env::var_os(self.name)
+        let value = std::env::var_os(self.name);
+        observability::read(self, observability::Read::Raw(value.as_deref()));
+        value
+    }
+
+    /// Report a typed selection already made by the consumer, without reading the environment.
+    /// Can be used to defer reporting a startup decision until the runtime inventory is enabled.
+    pub fn report_value(&self, evidence: &ValueEvidence) {
+        observability::read(self, observability::Read::Resolved(evidence));
     }
 
     /// Whether the variable is set, to any value.
     pub fn is_set(&self) -> bool {
-        std::env::var_os(self.name).is_some()
+        let set = std::env::var_os(self.name).is_some();
+        observability::read(self, observability::Read::IsSet(set));
+        set
     }
 
     /// Whether the switch is on under its [`Rule`]. A [`Rule::Value`] switch is on when it is set.
     /// Reads the environment at each call; [`switch_on!`](crate::switch_on) reads it once.
     pub fn on(&self) -> bool {
-        match self.rule {
+        let on = match self.rule {
             Rule::Number => crate::env_flag(self.name, self.default == "on"),
-            _ => self.on_for(self.var_os().as_deref()),
-        }
+            _ => self.on_for(std::env::var_os(self.name).as_deref()),
+        };
+        observability::read(self, observability::Read::On(on));
+        on
     }
 
     /// What [`Switch::on`] answers when the variable holds `raw` (`None`: unset), without reading
@@ -185,6 +202,9 @@ pub fn find(name: &str) -> Option<&'static Switch> {
 macro_rules! switches {
     ($( $name:ident: $kind:ident = $default:literal, $scope:ident, $status:ident, $rule:ident, $purpose:literal
         $(, requires $req:ident)? ; )*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum ObservationSlot { $($name,)* }
+
         $(
             #[doc = $purpose]
             pub const $name: $crate::switches::Switch = $crate::switches::Switch {
@@ -196,6 +216,7 @@ macro_rules! switches {
                 rule: $crate::switches::Rule::$rule,
                 purpose: $purpose,
                 requires: $crate::switches::switches!(@requires $($req)?),
+                observation_slot: ObservationSlot::$name as usize,
             };
         )*
         /// Every switch, in the order of the table.
@@ -289,6 +310,7 @@ mod tests {
             rule: Rule::Set,
             purpose: "Test input",
             requires: None,
+            observation_slot: ALL.len(),
         };
         let read = || crate::switch_on!(ONCE);
         // SAFETY: no other test or thread reads this variable.
@@ -331,6 +353,7 @@ mod tests {
             rule: Rule::Set,
             purpose: "Test input",
             requires: None,
+            observation_slot: ALL.len(),
         }
     }
 
@@ -396,6 +419,7 @@ mod tests {
             rule: Rule::UnlessZero,
             purpose: "Test input",
             requires: None,
+            observation_slot: ALL.len(),
         };
         const NUMBER: Switch = Switch {
             name: "BAREMETAL_TEST_REGISTRY_NUMBER",

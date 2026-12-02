@@ -3067,6 +3067,22 @@ struct Presenter {
     blended: Option<ID3D12Resource>,
 }
 
+fn trace_swap_chain(chain: &IDXGISwapChain3, operation: &str, width: u32, height: u32, format: DXGI_FORMAT) {
+    if tracing::enabled!(target: "baremetal_display", tracing::Level::INFO) {
+        // SAFETY: a live swap chain; GetDesc1 does not acquire a back buffer.
+        let configured = unsafe { chain.GetDesc1() }.ok().map(|d| (d.Width, d.Height, d.Format.0));
+        tracing::info!(
+            target: "baremetal_display",
+            operation,
+            requested_width = width,
+            requested_height = height,
+            requested_format = format.0,
+            ?configured,
+            "observability: display DXGI host swap chain"
+        );
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -3338,7 +3354,10 @@ impl Host {
                 }
             })?;
             match resized {
-                Ok(()) => (p.width, p.height, p.format) = (width, height, format),
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    trace_swap_chain(&p.swap_chain, "resize", width, height, format);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, format = format.0, "swap chain not resized");
                     return None;
@@ -3445,6 +3464,7 @@ impl Host {
                 .map_err(|e| ("swap chain", e))?;
             let copy = self.new_list().map_err(|e| ("copy list", e))?;
             copy.close();
+            trace_swap_chain(&swap_chain, "create", width, height, format);
             tracing::info!(width, height, format = format.0, "presenting to a window");
             Ok(Presenter {
                 swap_chain,
