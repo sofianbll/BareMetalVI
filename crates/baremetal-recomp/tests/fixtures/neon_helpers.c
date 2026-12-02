@@ -54,12 +54,12 @@ static X128 cancel_d(X128 a, X128 b) { X128 c; for (int k = 0; k < 2; k++) { c.g
 static long fails;
 static long counts[32];
 static const char *names[32];
-static void check(int id, const char *name, X128 fast, X128 slow, const X128 *in, int nin, int arg) {
+static void check(int id, const char *name, X128 fast, X128 want, const X128 *in, int nin, int arg) {
   counts[id]++; names[id] = name;
-  if (fast.q[0] == slow.q[0] && fast.q[1] == slow.q[1]) return;
+  if (fast.q[0] == want.q[0] && fast.q[1] == want.q[1]) return;
   if (fails++ < 20) {
-    printf("MISMATCH %s arg=%d fast=%016llx%016llx scalar=%016llx%016llx in:", name, arg,
-           (unsigned long long)fast.q[1], (unsigned long long)fast.q[0], (unsigned long long)slow.q[1], (unsigned long long)slow.q[0]);
+    printf("MISMATCH %s arg=%d fast=%016llx%016llx want=%016llx%016llx in:", name, arg,
+           (unsigned long long)fast.q[1], (unsigned long long)fast.q[0], (unsigned long long)want.q[1], (unsigned long long)want.q[0]);
     for (int i = 0; i < nin; i++) printf(" %016llx%016llx", (unsigned long long)in[i].q[1], (unsigned long long)in[i].q[0]);
     printf("\n");
   }
@@ -69,6 +69,29 @@ static u64 get_fpcr(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); r
 static void set_fpcr(u64 v) { __asm__ volatile("msr fpcr, %0" : : "r"(v) : "memory"); }
 /* The FPCR bits a setting really took (AH and FIZ read as zero without FEAT_AFP). */
 static u64 get_fpcr_in(u64 want, u64 base) { set_fpcr((base & ~(0xfull << 22 | 3ull)) | want); u64 v = get_fpcr() & (0xfull << 22 | 3ull); set_fpcr(base); return v; }
+
+/* Intel FP reference, "NaN Behavior: FMA (X*Y + Z)": first NaN in X,Y,Z order, quieted. */
+static void fma_nan_answers(void) {
+  const u32 sn = 0xff812345, qn = 0xffc12345;
+  const u64 snd = 0xfff0000000012345ull, qnd = 0xfff8000000012345ull;
+  const X128 d = { .q = { 0x0123456789abcdefull, 0xfedcba9876543210ull } };
+  for (int n = 0; n < 3; n++) {
+    X128 f[4] = { { .f = { 1, 1, 1, 1 } }, { .f = { 2, 2, 2, 2 } }, { .f = { 3, 3, 3, 3 } }, d };
+    X128 g[4] = { { .g = { 1, 1 } }, { .g = { 2, 2 } }, { .g = { 3, 3 } }, d };
+    f[n] = (X128){ .d = { sn, sn, sn, sn } };
+    g[n] = (X128){ .q = { snd, snd } };
+    if (n < 2) { f[n + 1].d[1] = 0x7fc54321; g[n + 1].q[1] = 0x7ff8000000054321ull; }
+    X128 fps = { .d = { qn, qn, qn, qn } }, fpd = { .q = { qnd, qnd } }, fss = d, fsd = d;
+    fss.d[0] = qn;
+    fsd.q[0] = qnd;
+    for (int m = 0; m < 4; m++) {
+      check(0, "fma_ps", h_fma_ps(f[0], f[1], f[2], m & 1, m >> 1), fps, f, 3, m);
+      check(1, "fma_ss", h_fma_ss(d, f[0], f[1], f[2], m & 1, m >> 1), fss, f, 4, m);
+      check(14, "fma_pd", h_fma_pd(g[0], g[1], g[2], m & 1, m >> 1), fpd, g, 3, m);
+      check(15, "fma_sd", h_fma_sd(d, g[0], g[1], g[2], m & 1, m >> 1), fsd, g, 4, m);
+    }
+  }
+}
 
 __attribute__((noinline)) static void float_round(long iters) {
   for (long it = 0; it < iters; it++) {
@@ -101,6 +124,7 @@ __attribute__((noinline)) static void float_round(long iters) {
 
 int main(int argc, char **argv) {
   long iters = argc > 1 ? atol(argv[1]) : 200000;
+  fma_nan_answers();
   /* Every edge triple for the FMA forms. */
   for (unsigned i = 0; i < NEF; i++) for (unsigned j = 0; j < NEF; j++) for (unsigned k = 0; k < NEF; k++) {
     X128 a, b, c; for (int l = 0; l < 4; l++) { a.d[l] = edge_f[i]; b.d[l] = edge_f[j]; c.d[l] = edge_f[(k + l) % NEF]; }

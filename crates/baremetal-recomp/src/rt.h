@@ -294,6 +294,9 @@ u64 rt_xgetbv(u32 index);
 u64 rt_rdtsc(void);
 
 /* x86 returns the negative "real indefinite" QNaN for invalid operations; ARM returns a positive one. */
+static inline float rt_quiet_f(float a) { u32 b; memcpy(&b, &a, 4); b |= 0x00400000u; memcpy(&a, &b, 4); return a; }
+static inline double rt_quiet_d(double a) { u64 b; memcpy(&b, &a, 8); b |= 0x0008000000000000ull; memcpy(&a, &b, 8); return a; }
+
 /* Done on the bit patterns: LLVM treats every NaN as equivalent and would delete a float-typed fix-up.
  * -DRT_FPCR_AH (BAREMETAL_LIFT_FPCR_AH=1, #745): the runtime sets FPCR.AH (FEAT_AFP) while lifted code runs, so the
  * hardware gives the negative default NaN; only the first-operand NaN check below stays (one compare, cold branch).

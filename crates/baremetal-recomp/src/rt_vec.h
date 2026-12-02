@@ -326,17 +326,17 @@ static inline double nan3d(double r, double a, double b, double c) {
   if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull && (bc << 1) <= 0xFFE0000000000000ull) br = 0xFFF8000000000000ull;
   memcpy(&r, &br, 8); return r;
 }
-/* A NaN operand passes through unchanged (negation applies only to the arithmetic). */
+/* Quiet the first NaN in multiply/multiply/add order; negation applies only to arithmetic. */
 static inline float fma1f(float a, float b, float c, int ng, int sc) {
-  if (a != a) return a;
-  if (b != b) return b;
-  if (c != c) return c;
+  if (a != a) return rt_quiet_f(a);
+  if (b != b) return rt_quiet_f(b);
+  if (c != c) return rt_quiet_f(c);
   return nan3f(fmaf(ng ? -a : a, b, sc ? -c : c), a, b, c);
 }
 static inline double fma1d(double a, double b, double c, int ng, int sc) {
-  if (a != a) return a;
-  if (b != b) return b;
-  if (c != c) return c;
+  if (a != a) return rt_quiet_d(a);
+  if (b != b) return rt_quiet_d(b);
+  if (c != c) return rt_quiet_d(c);
   return nan3d(fma(ng ? -a : a, b, sc ? -c : c), a, b, c);
 }
 static inline X128 RT_NH(h_fma_ps)(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], ng, sc); return r; }
