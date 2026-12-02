@@ -52,7 +52,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LIFT_NEON_HELPERS` | bool | on | unless 0 | kill switch | Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge) |
 | `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_PGO` | string | unset | value | experimental | Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16) |
-| `BAREMETAL_LIFT_SEH_DELTA_SPILL` | bool | off | only 1 | experimental | Lift input: 1 spills only the changed register between pairs of stack loads at SEH marks (#745, expires 14 days after merge) |
+| `BAREMETAL_LIFT_SEH_DELTA_SPILL` | bool | off | only 1 | experimental | Lift input: 1 spills just the changed register between paired SEH stack loads (#745, expires 14 days after merge) |
 | `BAREMETAL_LIFT_TAIL_ABI_SPILL` | bool | off | only 1 | experimental | Lift input: 1 uses the ABI spill for proven two-instruction tail thunks (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_TSO` | enum | default | value | diagnostic | Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31) |
 | `BAREMETAL_LIFT_WRITE_SPILL` | enum | off | value | experimental | Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30) |

@@ -54,7 +54,7 @@ super::switches! {
     LIFT_PGO: String = "unset", App, Experimental, Value,
         "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
     LIFT_SEH_DELTA_SPILL: Bool = "off", App, Experimental, OnlyOne,
-        "Lift input: 1 spills only the changed register between pairs of stack loads at SEH marks (#745, expires 14 days after merge)";
+        "Lift input: 1 spills just the changed register between paired SEH stack loads (#745, expires 14 days after merge)";
     LIFT_TAIL_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
         "Lift input: 1 uses the ABI spill for proven two-instruction tail thunks (#745, expires 2026-12-16)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
