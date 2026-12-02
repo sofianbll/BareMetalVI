@@ -6,6 +6,7 @@ pub mod host_lib;
 pub mod image;
 pub mod lift;
 pub mod saved_regs;
+mod tail_abi_spill;
 pub mod tso_relaxed;
 pub mod write_spill;
 
@@ -429,16 +430,19 @@ pub fn lift_image_with_host_lib(img: &Image, mode: host_lib::HostLibMode) -> Res
     let is_func = |va: u64| starts.contains(&va);
     let saved = SavedReads::new(img);
     let reads = |va: u64| saved.get(va);
-    let mut unit = host_lib::lift_unit(
-        &lift::Ctx {
-            image_base: base,
-            is_func: &is_func,
-            saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
-        },
-        &fins,
-        &hl_matches,
-        mode,
-    );
+    let ctx = lift::Ctx {
+        image_base: base,
+        is_func: &is_func,
+        saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
+    };
+    let mut unit = if let Some(proof) = tail_abi_spill::Proof::new(img, mode) {
+        // The monolithic emitter does not emit secondary entries; still exclude them from the proof.
+        let entries = inner_entries(img, &funcs, &[]);
+        let sites = proof.sites(funcs.iter().map(|(f, _)| f).zip(&fins), &entries);
+        lift::lift_unit_with_tail_spill(&ctx, &fins, &sites)
+    } else {
+        host_lib::lift_unit(&ctx, &fins, &hl_matches, mode)
+    };
     unit.c.push_str(&image_id_of(img)?.c_definition());
     Ok(unit)
 }
@@ -505,6 +509,7 @@ pub fn lift_image_split_with_host_lib(
     };
     let base = img.info.image_base;
     let entries = inner_entries(img, &funcs, extra);
+    let tail_proof = tail_abi_spill::Proof::new(img, host_lib_mode);
     eprintln!(
         "{} entries inside {} functions (jumps into the middle of them)",
         entries.values().map(Vec::len).sum::<usize>(),
@@ -596,7 +601,12 @@ pub fn lift_image_split_with_host_lib(
                                 entries: entries.get(&f.begin).cloned().unwrap_or_default(),
                             })
                             .collect();
-                        let u = host_lib::lift_part(&ctx, &fins, &hl_matches, host_lib_mode);
+                        let u = if let Some(proof) = &tail_proof {
+                            let sites = proof.sites(part.iter().map(|(f, _)| f).zip(&fins), &entries);
+                            lift::lift_part_with_tail_spill(&ctx, &fins, &sites)
+                        } else {
+                            host_lib::lift_part(&ctx, &fins, &hl_matches, host_lib_mode)
+                        };
                         lifted.fetch_add(u.lifted.len(), Relaxed);
                         stubbed.lock().unwrap().extend(u.failed.iter().map(|(va, e)| ((va - base) as u32, e.clone())));
                         write_if_changed(&dir.join(format!("{name}.c")), u.c)?;

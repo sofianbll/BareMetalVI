@@ -57,10 +57,14 @@ pub struct Unit {
 /// One translation unit of a split build: bodies only, `#include "rt.h"`, declarations just for the
 /// functions it calls. The dispatch table is emitted once by `table_unit`.
 pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
+    lift_part_with_tail_spill(ctx, funcs, &BTreeMap::new())
+}
+
+pub(crate) fn lift_part_with_tail_spill(ctx: &Ctx, funcs: &[FuncIn], sites: &BTreeMap<u64, u64>) -> Unit {
     let mut u = Unit::default();
     let mut body = String::new();
     for f in funcs {
-        match lift_function(ctx, f) {
+        match lift_function_with_tail_spill(ctx, f, sites.get(&f.begin_va).copied()) {
             Ok(s) => {
                 body.push_str(&s);
                 u.lifted.push(f.begin_va);
@@ -159,6 +163,10 @@ fn name(va: u64, base: u64) -> String {
 /// Lifts a set of functions into one C translation unit (runtime header
 /// included, jump-table dispatch table emitted).
 pub fn lift_unit(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
+    lift_unit_with_tail_spill(ctx, funcs, &BTreeMap::new())
+}
+
+pub(crate) fn lift_unit_with_tail_spill(ctx: &Ctx, funcs: &[FuncIn], sites: &BTreeMap<u64, u64>) -> Unit {
     let mut u = Unit::default();
     let _ = writeln!(
         u.c,
@@ -169,7 +177,7 @@ pub fn lift_unit(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
         let _ = writeln!(u.c, "void {}(Cpu *c);", name(f.begin_va, ctx.image_base));
     }
     for f in funcs {
-        match lift_function(ctx, f) {
+        match lift_function_with_tail_spill(ctx, f, sites.get(&f.begin_va).copied()) {
             Ok(s) => {
                 u.c.push_str(&s);
                 u.lifted.push(f.begin_va);
@@ -198,6 +206,7 @@ pub fn lift_unit(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
 struct L<'a> {
     ctx: &'a Ctx<'a>,
     f: &'a FuncIn<'a>,
+    tail_abi_spill: Option<u64>,
     o: String,
     /// The function touches vector registers, so ymm upper halves travel with it.
     y: bool,
@@ -1053,7 +1062,12 @@ impl L<'_> {
             }
             M::Jmp => match i.op0_kind() {
                 OpKind::NearBranch64 => {
-                    let s = self.jump_to(i.near_branch_target(), labels);
+                    let t = i.near_branch_target();
+                    let s = if self.tail_abi_spill == Some(i.ip()) {
+                        format!("__asm__ volatile(\"\" ::: \"memory\");\n{{ SPILL_CALL(); {}(c); return; }}", name(t, self.ctx.image_base))
+                    } else {
+                        self.jump_to(t, labels)
+                    };
                     self.emit(&s);
                 }
                 OpKind::Register => {
@@ -1159,7 +1173,11 @@ fn uses_vector(i: &Instruction) -> bool {
 }
 
 pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
-    let (o, errs) = lift_core(ctx, f, false);
+    lift_function_with_tail_spill(ctx, f, None)
+}
+
+fn lift_function_with_tail_spill(ctx: &Ctx, f: &FuncIn, tail_abi_spill: Option<u64>) -> Result<String, String> {
+    let (o, errs) = lift_core(ctx, f, false, tail_abi_spill);
     match errs.into_iter().next() {
         Some(e) => {
             // Data inside the function's range (a jump table or constants after the `ret`) decodes as junk the lifter
@@ -1178,7 +1196,7 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
                 landing_pads: f.landing_pads.clone(),
                 entries: f.entries.clone(),
             };
-            let (o, errs) = lift_core(ctx, &pruned, false);
+            let (o, errs) = lift_core(ctx, &pruned, false, None);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
                 None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
@@ -1270,10 +1288,10 @@ pub fn reachable(f: &FuncIn) -> std::collections::HashSet<u64> {
 
 /// Every unsupported-instruction error in `f` (not just the first), for ranking what to lift next.
 pub fn unsupported(ctx: &Ctx, f: &FuncIn) -> Vec<String> {
-    lift_core(ctx, f, true).1
+    lift_core(ctx, f, true, None).1
 }
 
-fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
+fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, tail_abi_spill: Option<u64>) -> (String, Vec<String>) {
     // Leaders: branch targets inside the function and jump-table targets.
     let mut labels = BTreeSet::new();
     for i in f.ins {
@@ -1312,6 +1330,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let mut l = L {
         ctx,
         f,
+        tail_abi_spill,
         o: String::new(),
         y,
         ips: f.ins.iter().map(|i| i.ip()).collect(),
@@ -1330,7 +1349,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }
     let mut body_at = 0;
     if pads.is_empty() {
-        let _ = writeln!(l.o, "void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
+        let attr = if tail_abi_spill.is_some() { "__attribute__((noinline)) " } else { "" };
+        let _ = writeln!(l.o, "{attr}void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
         body_at = l.o.len();
     } else {
         // The body takes `resume`: set when the host unwound to this frame, with the landing pad in

@@ -273,24 +273,7 @@ pub struct Line {
 /// Lifts `cases` and runs only the arm64 build (for instructions Rosetta 2 cannot run), 300 inputs each.
 pub fn run_arm_only(label: &str, cases: Vec<Case>) -> Vec<Line> {
     let (dir, _) = prepare(label, &cases, 0);
-    write_runtime(&dir);
-    run(Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-O2",
-            "-ffp-contract=off",
-            "-Wno-unused",
-            "-DLIFTED",
-        ])
-        .args(env_cflags())
-        .arg("-I")
-        .arg(&dir)
-        .arg(dir.join("driver.c"))
-        .arg(dir.join("unit.c"))
-        .arg(dir.join("rt_host.c"))
-        .arg("-o")
-        .arg(dir.join("drv_arm")));
+    compile_arm_only(&dir, &["driver.c", "unit.c"], &[]);
     let out = run(Command::new(dir.join("drv_arm"))
         .arg("image.bin")
         .current_dir(&dir));
@@ -310,6 +293,21 @@ pub fn run_arm_only(label: &str, cases: Vec<Case>) -> Vec<Line> {
             }
         })
         .collect()
+}
+
+/// Builds already-lifted sources without checking for or running the x86 toolchain.
+pub fn compile_arm_only(dir: &std::path::Path, files: &[&str], flags: &[&str]) {
+    write_runtime(dir);
+    run(Command::new("clang")
+        .args(["-arch", "arm64", "-O2", "-ffp-contract=off", "-Wno-unused", "-DLIFTED"])
+        .args(env_cflags())
+        .args(flags)
+        .arg("-I")
+        .arg(dir)
+        .args(files.iter().map(|name| dir.join(name)))
+        .arg(dir.join("rt_host.c"))
+        .arg("-o")
+        .arg(dir.join("drv_arm")));
 }
 
 /// Assembles and lifts `cases` into `target/tmp/<label>`; returns the directory and snippet spans.
