@@ -12,6 +12,8 @@ pub trait DescriptorBackend: GraphicsBackend {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+    #[cfg(target_os = "macos")]
+    fn trace_memory_residency(&self) {}
 }
 
 #[cfg(target_os = "macos")]
@@ -25,6 +27,16 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
+    }
+    fn trace_memory_residency(&self) {
+        baremetal_metal::memory_trace::report_residency(self);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<B: DescriptorBackend> NativeHost<B> {
+    pub(crate) fn mirror_cache_entries(&self) -> usize {
+        self.mirror_cache.borrow().len()
     }
 }
 

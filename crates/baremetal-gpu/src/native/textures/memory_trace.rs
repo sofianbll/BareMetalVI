@@ -3,7 +3,8 @@
 //! copies whose last upload was blank, and the descriptor view table. The switch page says what
 //! each line means. Called from `Title::trace_memory`.
 
-use super::super::host::{DescriptorBackend, NativeHost};
+use super::super::host::DescriptorBackend;
+use super::super::memory::PoolInfo;
 use super::super::title::Title;
 use crate::descriptor::View;
 use baremetal_backend::resources::PresentBackend;
@@ -15,9 +16,34 @@ fn mib(b: u64) -> u64 {
 }
 
 pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
-    tracing::info!("memory by kind: pools: {}", pools(&title.host));
+    let host = &title.host;
+    tracing::info!(
+        title_resource_descriptor_heaps = host.resource_heaps(),
+        live_typed_view_entries = host.live_typed_views(),
+        "observability: memory gpu heaps"
+    );
+    host.backend.trace_memory_residency();
+    let (pools, mapped_pool_va_bytes) = pools(&host.memory().mappings().1, resident_bytes);
+    tracing::info!("memory by kind: pools: {pools}");
+    tracing::info!(
+        mapped_pool_va_bytes,
+        reservation_commit = "unavailable",
+        "observability: memory title virtual"
+    );
+    tracing::info!(
+        mirror_entries = host.mirror_cache_entries(),
+        pipeline_entries = title.pipelines.len(),
+        rectangle_pipeline_entries = title.rect_pipes.len(),
+        console_pipeline_entries = title.console_pipes.len(),
+        thread_pipeline_entries = title.thread_pipes.len(),
+        "observability: memory caches"
+    );
     let (spans, bytes) = super::super::host::span_pruning::retired_totals();
-    tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
+    tracing::info!(
+        spans,
+        bytes,
+        "memory by kind: idle spans queued for retirement"
+    );
     tracing::info!("memory by kind: blank textures: {}", blank(title));
     tracing::info!(
         "memory by kind: views: {}",
@@ -35,13 +61,17 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     );
 }
 
-/// The title's pools: their bytes, the bytes the title shows the host now (each once), and their
-/// pages in memory now.
-fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
-    let tables = host.memory().mappings().1;
+/// The legacy physical pool line and the bytes mapped in the title's virtual address space.
+/// Two title addresses showing the same pool bytes count twice only in the virtual total.
+fn pools(
+    tables: &[(usize, usize, PoolInfo, usize)],
+    resident_bytes: impl Fn(usize, usize) -> u64,
+) -> (String, u64) {
     let mut shown: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     let mut bases: HashMap<usize, (usize, usize)> = HashMap::new();
-    for (_, len, p, offset) in &tables {
+    let mut mapped_pool_va_bytes = 0;
+    for (_, len, p, offset) in tables {
+        mapped_pool_va_bytes += *len as u64;
         shown.entry(p.id).or_default().push((*offset, offset + len));
         bases.insert(p.id, (p.base, p.len));
     }
@@ -51,12 +81,15 @@ fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
         .values()
         .map(|&(base, len)| resident_bytes(base, len))
         .sum();
-    format!(
-        "{} mapped ({} MiB), {} MiB shown by the title, {} MiB in memory",
-        bases.len(),
-        mib(pool_bytes),
-        mib(shown_bytes),
-        mib(resident),
+    (
+        format!(
+            "{} mapped ({} MiB), {} MiB shown by the title, {} MiB in memory",
+            bases.len(),
+            mib(pool_bytes),
+            mib(shown_bytes),
+            mib(resident),
+        ),
+        mapped_pool_va_bytes,
     )
 }
 
@@ -177,6 +210,34 @@ fn union_bytes_counts_overlapping_and_repeated_ranges_once() {
         25
     );
     assert_eq!(union_bytes(Vec::new()), 0);
+}
+
+#[test]
+fn pool_aliases_count_at_each_virtual_address_but_not_in_physical_bytes() {
+    let m = 1 << 20;
+    let pool = PoolInfo {
+        id: 1,
+        base: 16 * m,
+        len: 8 * m,
+        memory_entry: None,
+    };
+    let maps = [
+        (32 * m, 2 * m, pool.clone(), 0),
+        (34 * m, 2 * m, pool.clone(), 0),
+        (36 * m, m, pool, 2 * m),
+    ];
+    let reads = std::cell::Cell::new(0);
+    let (line, va_bytes) = pools(&maps, |base, len| {
+        reads.set(reads.get() + 1);
+        assert_eq!((base, len), (16 * m, 8 * m));
+        2 * m as u64
+    });
+    assert_eq!(va_bytes, 5 * m as u64);
+    assert_eq!(reads.get(), 1);
+    assert_eq!(
+        line,
+        "1 mapped (8 MiB), 3 MiB shown by the title, 2 MiB in memory"
+    );
 }
 
 /// A range the process has just written is counted whole, in host pages: with 4 KiB assumed on a

@@ -1,5 +1,7 @@
-//! Metal shader activity sampled alongside the host's memory trace.
+//! Metal and process counters sampled alongside the host's memory trace.
 
+use crate::metal::Metal;
+use objc2_metal::MTLResidencySet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -15,9 +17,26 @@ static ACTIVITY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn record(activity: Activity) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok()) {
+    if *ON.get_or_init(|| baremetal_core::switches::TRACE_MEMORY.var().is_ok()) {
         ACTIVITY[activity as usize].fetch_add(1, Relaxed);
     }
+}
+
+/// Configured residency and set membership, not the physical pages resident at this instant.
+pub fn report_residency(metal: &Metal) {
+    let counts = metal.residency_counts();
+    let pool = metal.pool_set.borrow();
+    tracing::info!(
+        heap_sets_enabled = metal.residency_sets(),
+        queue_pool_set_enabled = metal.pool_sets,
+        request_heap_residency_enabled = metal.request_residency,
+        max_observed_heap_set_bytes = counts.heap_set_bytes,
+        max_observed_named_heap_allocations = counts.heap_allocations,
+        pool_set_initialized = pool.is_some(),
+        pool_set_bytes = pool.as_ref().map(|set| set.allocatedSize()),
+        pool_set_allocations = pool.as_ref().map(|set| set.allocationCount()),
+        "observability: memory residency"
+    );
 }
 
 /// Emits process-wide counts since the previous memory sample. Counts are object activity,

@@ -29,6 +29,7 @@ mod coreaudio;
 pub use coreaudio::set_windowed_mute;
 pub(crate) mod fake_dll;
 pub(crate) mod files;
+mod memory_trace;
 mod mf;
 mod mixer;
 mod unwinding;
@@ -141,9 +142,21 @@ fn zero_sleep_yields_and_positive_sleep_waits() {
 
 // Memory.
 
-/// What `VirtualAlloc` made, by base address: `VirtualFree(MEM_RELEASE)` takes
-/// the whole region.
-static REGIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReservationOrigin {
+    Win32,
+    XMem,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reservation {
+    len: usize,
+    origin: ReservationOrigin,
+}
+
+/// What `VirtualAlloc` or `XMemVirtualAlloc` reserved, by base address:
+/// `VirtualFree(MEM_RELEASE)` takes the whole region.
+static REGIONS: Mutex<BTreeMap<usize, Reservation>> = Mutex::new(BTreeMap::new());
 
 /// Who made each region of `REGIONS` (`BAREMETAL_TRACE_OWNERS` only).
 static REGION_OWNERS: Mutex<BTreeMap<usize, Owner>> = Mutex::new(BTreeMap::new());
@@ -151,8 +164,7 @@ static REGION_OWNERS: Mutex<BTreeMap<usize, Owner>> = Mutex::new(BTreeMap::new()
 /// Lets `VirtualFree(MEM_RELEASE)` release a region another module reserved
 /// (`xmem`'s `XMemVirtualAlloc`), and takes it back when that module frees it.
 pub(crate) fn adopt_region(base: usize, len: usize) {
-    lock(&REGIONS).insert(base, len);
-    region_made(base);
+    track_region(base, len, ReservationOrigin::XMem);
 }
 
 pub(crate) fn forget_region(base: usize) {
@@ -162,10 +174,12 @@ pub(crate) fn forget_region(base: usize) {
     }
 }
 
-fn region_made(base: usize) {
+fn track_region(base: usize, len: usize, origin: ReservationOrigin) {
+    lock(&REGIONS).insert(base, Reservation { len, origin });
     if tracing_owners() {
         lock(&REGION_OWNERS).insert(base, Owner::now());
     }
+    memory_trace::start();
 }
 
 /// The region of `REGIONS` holding `at`, if any: its base and length.
@@ -173,7 +187,7 @@ fn region_at(at: usize) -> Option<(usize, usize)> {
     lock(&REGIONS)
         .range(..=at)
         .next_back()
-        .map(|(&base, &len)| (base, len))
+        .map(|(&base, r)| (base, r.len))
         .filter(|&(base, len)| at < base + len)
 }
 
@@ -200,7 +214,7 @@ pub(crate) fn try_region_containing(at: usize) -> Result<Option<(usize, usize)>,
     Ok(regions
         .range(..=at)
         .next_back()
-        .map(|(&base, &len)| (base, len))
+        .map(|(&base, r)| (base, r.len))
         .filter(|&(base, len)| at < base + len))
 }
 
@@ -216,7 +230,7 @@ pub(crate) fn region_of(base: usize, len: usize) -> Result<(), Held> {
     let near = lock(&REGIONS)
         .range(..=base)
         .next_back()
-        .map(|(&b, &l)| (b, l));
+        .map(|(&b, r)| (b, r.len));
     match near {
         Some((b, l)) if base.saturating_add(len) <= b + l => Ok(()),
         Some(r) => Err(region_held("nearest region below", r, r.0)),
@@ -304,8 +318,7 @@ pub extern "system" fn VirtualAlloc(
                     return Err(e);
                 }
             }
-            lock(&REGIONS).insert(p as usize, len);
-            region_made(p as usize);
+            track_region(p as usize, len, ReservationOrigin::Win32);
             Ok(p)
         })
     } else if kind & MEM_COMMIT != 0 && at != 0 {
@@ -347,13 +360,13 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         let inside = lock(&REGIONS)
             .range(..=at)
             .next_back()
-            .is_some_and(|(&base, &len)| at + size <= base + len);
+            .is_some_and(|(&base, r)| at + size <= base + r.len);
         if !inside {
             set_error(ERROR_INVALID_PARAMETER);
         }
         return i32::from(inside);
     } else if kind & MEM_RELEASE != 0 {
-        let Some(len) = lock(&REGIONS).remove(&(address as usize)) else {
+        let Some(Reservation { len, .. }) = lock(&REGIONS).remove(&(address as usize)) else {
             set_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
@@ -1394,7 +1407,13 @@ mod memory_tests {
                 p.cast::<u8>().add(granules - 1).write(1);
                 p.cast::<u8>().write(2);
             }
-            assert_eq!(lock(&REGIONS)[&(p as usize)], granules);
+            assert_eq!(
+                lock(&REGIONS)[&(p as usize)],
+                Reservation {
+                    len: granules,
+                    origin: ReservationOrigin::Win32,
+                }
+            );
             bases.push(p);
         }
         // Splitting a placeholder inside a region succeeds, outside it fails.
@@ -1431,6 +1450,13 @@ mod memory_tests {
 
         let second = p.cast::<u8>().wrapping_add(GRANULARITY).cast();
         assert_eq!(VirtualAlloc(second, GRANULARITY, MEM_COMMIT, 0x04), second);
+        assert_eq!(
+            lock(&REGIONS)[&(p as usize)],
+            Reservation {
+                len: 2 * GRANULARITY,
+                origin: ReservationOrigin::XMem,
+            }
+        );
         let pool = pool_shown_at(second as usize).expect("VirtualAlloc commit backed with pool");
         let gpu = pools().iter().find(|info| info.id == pool).expect("live").base as *const u8;
         // SAFETY: committed read-write; the pool's base mirrors `second`.
