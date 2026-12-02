@@ -2513,6 +2513,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        #[cfg(target_os = "macos")]
+        super::target_cache::resource_changed(key);
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         let mut versions = self.resource_versions.borrow_mut();

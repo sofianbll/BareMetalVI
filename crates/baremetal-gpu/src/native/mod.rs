@@ -66,6 +66,8 @@ pub mod memory;
 pub mod memwatch;
 #[cfg(target_os = "macos")]
 mod packet_prep;
+#[cfg(target_os = "macos")]
+mod target_cache;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
