@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum SettingsPage: String, CaseIterable, Identifiable {
     case general, builds, switches, storage, runs
@@ -32,10 +33,14 @@ struct LaunchProblem: Equatable {
 
 @MainActor @Observable
 final class AppModel {
-    let settings = SettingsStore()
+    let settings: SettingsStore
     let builds = BuildStore()
     let runner = GameRunner()
     let storage = StorageStore()
+
+    init(settings: SettingsStore? = nil) {
+        self.settings = settings ?? SettingsStore()
+    }
     /// The open Settings page; nil when the sheet is closed.
     var settingsPage: SettingsPage?
     var switches: [SwitchInfo] = []
@@ -105,7 +110,7 @@ final class AppModel {
     var gameFolderChecked: (path: String, hasExecutable: Bool)?
 
     func checkGameFolder() async {
-        guard let folder = settings.gameFolder else { gameFolderChecked = nil; art = .empty; return }
+        guard let folder = settings.gameFolder else { gameFolderChecked = nil; return }
         let found = await Task.detached { GeneralView.hasExecutable(folder) }.value
         gameFolderChecked = (folder.path, found)
     }
@@ -116,8 +121,16 @@ final class AppModel {
     }
 
     func loadArt() async {
-        art = await GameArt.load(gameFolder: settings.gameFolder,
-                                 fallbackImage: settings.data.backgroundImage.map { URL(fileURLWithPath: $0) })
+        let gameFolderPath = settings.data.gameFolder
+        let style = settings.data.backgroundStyle
+        let customPath = settings.data.backgroundImage
+        let customURL = customPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        let loaded = await GameArt.load(gameFolder: settings.gameFolder, style: style, customImage: customURL)
+        guard !Task.isCancelled,
+              settings.data.gameFolder == gameFolderPath,
+              settings.data.backgroundStyle == style,
+              settings.data.backgroundImage == customPath else { return }
+        art = loaded
     }
 
     var launchProblem: LaunchProblem? {
@@ -235,6 +248,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct RootView: View {
     @Environment(AppModel.self) private var model
 
+    private struct ArtKey: Equatable {
+        var gameFolder: String?
+        var backgroundStyle: BackdropStyle
+        var backgroundImage: String?
+    }
+
     var body: some View {
         @Bindable var model = model
         HomeView()
@@ -248,9 +267,14 @@ struct RootView: View {
             }
             .task(id: model.settings.data.gameFolder) {
                 await model.checkGameFolder()
+            }
+            .task(id: ArtKey(
+                gameFolder: model.settings.data.gameFolder,
+                backgroundStyle: model.settings.data.backgroundStyle,
+                backgroundImage: model.settings.data.backgroundImage
+            )) {
                 await model.loadArt()
             }
-            .onChange(of: model.settings.data.backgroundImage) { Task { await model.loadArt() } }
             .onChange(of: model.settings.data.appearance) { model.applyAppearance() }
             .onChange(of: model.settings.data.selectedBuild) { model.loadSwitches() }
     }
@@ -379,6 +403,17 @@ enum Panels {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
+        panel.message = message
+        panel.directoryURL = start
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    @MainActor static func chooseImage(message: String, start: URL? = nil) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
         panel.message = message
         panel.directoryURL = start
         return panel.runModal() == .OK ? panel.url : nil
