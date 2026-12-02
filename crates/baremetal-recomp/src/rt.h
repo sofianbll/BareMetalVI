@@ -229,7 +229,7 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define MASK(n) ((n) == 64 ? ~0ull : ((1ull << (n)) - 1))
 static inline u64 sx(u64 v, int bits) { return (u64)((s64)(v << (64 - bits)) >> (64 - bits)); }
 
-static inline int fl_cf(const Fl *f) {
+static inline __attribute__((always_inline)) int fl_cf(const Fl *f) {
   switch (f->k) {
   case FK_ADD: return f->r < f->a;
   case FK_ADC: return f->c ? f->r <= f->a : f->r < f->a;
@@ -242,7 +242,7 @@ static inline int fl_cf(const Fl *f) {
 static inline int fl_zf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 1) & 1 : f->r == 0; }
 static inline int fl_sf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 2) & 1 : (f->r >> (f->sz - 1)) & 1; }
 static inline int fl_pf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 4) & 1 : !__builtin_parityll(f->r & 0xff); }
-static inline int fl_of(const Fl *f) {
+static inline __attribute__((always_inline)) int fl_of(const Fl *f) {
   int s = f->sz - 1;
   switch (f->k) {
   case FK_ADD: case FK_ADC: return (((f->a ^ f->r) & (f->b ^ f->r)) >> s) & 1;
@@ -271,7 +271,7 @@ static inline void fl_set_ucomi(Fl *f, double a, double b) {
 }
 
 /* Update one flag, keep the rest. */
-static inline void fl_set_flag(Fl *f, int bit, int v) {
+static inline __attribute__((always_inline)) void fl_set_flag(Fl *f, int bit, int v) {
   u64 c = (u64)fl_cf(f) | (u64)fl_zf(f) << 1 | (u64)fl_sf(f) << 2 | (u64)fl_of(f) << 3 | (u64)fl_pf(f) << 4;
   c = (c & ~(1ull << bit)) | (u64)(v != 0) << bit;
   f->k = FK_RAW; f->c = c;
