@@ -15,7 +15,9 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
 extern __thread u64 rt_resume_va;
+__thread u64 rt_trap_rva;
 void rt_trap(const char *why) {
+  if (rt_trap_rva) fprintf(stderr, "rt_trap: guest site image+%#llx\n", (unsigned long long)rt_trap_rva);
   if (rt_resume_va) fprintf(stderr, "rt_trap: last resume address %#llx\n", (unsigned long long)rt_resume_va);
   /* Which lifted function trapped: its symbol (f_<rva> or fb_<rva>) and the image it is in. */
   Dl_info di;

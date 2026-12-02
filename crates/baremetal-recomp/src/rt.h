@@ -37,6 +37,9 @@ typedef void (*RtFn)(Cpu *);
 void rt_dispatch(Cpu *c, u64 target);
 void rt_unresolved(Cpu *c, u64 target);
 void rt_trap(const char *why);
+/* A guest `int3` (#28): rt_trap, naming the site (its RVA in the image of the lifted function) in its message. */
+extern __thread u64 rt_trap_rva;
+#define RT_INT3(ip) do { rt_trap_rva = (ip) - IMAGE_BASE; rt_trap("int3/ud2"); } while (0)
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
