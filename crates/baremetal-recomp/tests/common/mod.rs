@@ -63,6 +63,21 @@ pub fn env_cflags() -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn compile_arm(dir: &Path, driver: &Path, unit: &Path, flags: &[&str]) {
+    write_runtime(dir);
+    run(Command::new("clang")
+        .args(["-arch", "arm64", "-O2", "-ffp-contract=off", "-Wno-unused", "-DLIFTED"])
+        .args(env_cflags())
+        .args(flags)
+        .arg("-I")
+        .arg(dir)
+        .arg(driver)
+        .arg(unit)
+        .arg(dir.join("rt_host.c"))
+        .arg("-o")
+        .arg(dir.join("drv_arm")));
+}
+
 /// Builds `driver.c` twice (x86-64 original, arm64 + lifted unit) and returns both outputs.
 pub fn run_both(dir: &Path, driver: &str, unit: &str, args: &[&str]) -> (String, String) {
     run_both_with(dir, driver, unit, args, &[])

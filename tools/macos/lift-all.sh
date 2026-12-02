@@ -96,6 +96,7 @@ build_tools() {
     # BAREMETAL_LIFT_WRITE_SPILL (#745): the recompiler reads it too (spills store only what each function writes).
     if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
     if [[ ${BAREMETAL_LIFT_FUSE_CMP_JL-0} == 1 ]]; then printf 'fuse-cmp-jl=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_SEH_DELTA_SPILL:-0} == 1 ]]; then printf 'seh-delta-spill=1\n'; fi
     # BAREMETAL_LIFT_TSO=relaxed: the recompiler reads it as well (the CFLAGS are those of the default).
     if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
   } | shasum -a 256 | awk '{print $1}')
@@ -110,6 +111,10 @@ build_tools() {
   case ${BAREMETAL_LIFT_FUSE_CMP_JL-0} in
     0 | 1) ;;
     *) echo "BAREMETAL_LIFT_FUSE_CMP_JL must be 0 or 1" >&2; exit 2 ;;
+  esac
+  case ${BAREMETAL_LIFT_SEH_DELTA_SPILL-0} in
+    0 | 1) ;;
+    *) echo "BAREMETAL_LIFT_SEH_DELTA_SPILL must be 0 or 1" >&2; exit 2 ;;
   esac
   configure_l7_options
   configure_l2_options

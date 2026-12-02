@@ -365,6 +365,10 @@ pub fn write_spill() -> write_spill::Mode {
     }
 }
 
+fn seh_delta_spill() -> bool {
+    baremetal_core::switches::LIFT_SEH_DELTA_SPILL.on()
+}
+
 /// [`saved_regs::reads_saved`] over the code of `img`, remembered per callee (the lifting threads share it).
 struct SavedReads<'a> {
     img: &'a Image<'a>,

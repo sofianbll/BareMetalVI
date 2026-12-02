@@ -1167,7 +1167,8 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
 }
 
 fn lift_function_with_fusion(ctx: &Ctx, f: &FuncIn, fuse: bool) -> Result<String, String> {
-    let (o, errs) = lift_core(ctx, f, false, fuse);
+    let delta_spill = !f.landing_pads.is_empty() && crate::seh_delta_spill();
+    let (o, errs) = lift_core(ctx, f, false, fuse, delta_spill);
     match errs.into_iter().next() {
         Some(e) => {
             // Data inside the function's range (a jump table or constants after the `ret`) decodes as junk the lifter
@@ -1186,7 +1187,7 @@ fn lift_function_with_fusion(ctx: &Ctx, f: &FuncIn, fuse: bool) -> Result<String
                 landing_pads: f.landing_pads.clone(),
                 entries: f.entries.clone(),
             };
-            let (o, errs) = lift_core(ctx, &pruned, false, false);
+            let (o, errs) = lift_core(ctx, &pruned, false, false, delta_spill);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
                 None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
@@ -1278,7 +1279,7 @@ pub fn reachable(f: &FuncIn) -> std::collections::HashSet<u64> {
 
 /// Every unsupported-instruction error in `f` (not just the first), for ranking what to lift next.
 pub fn unsupported(ctx: &Ctx, f: &FuncIn) -> Vec<String> {
-    lift_core(ctx, f, true, false).1
+    lift_core(ctx, f, true, false, false).1
 }
 
 fn gpr_operands(i: &Instruction, count: u32) -> bool {
@@ -1327,7 +1328,7 @@ fn has_test_successors(jl: &Instruction, ins: &[Instruction]) -> bool {
     test_at(jl.next_ip()) && test_at(jl.near_branch_target())
 }
 
-fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<String>) {
+fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool, delta_spill: bool) -> (String, Vec<String>) {
     // Leaders: branch targets inside the function and jump-table targets.
     let mut labels = BTreeSet::new();
     for i in f.ins {
@@ -1372,6 +1373,34 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<Strin
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
     };
+    let mut pairs = BTreeMap::new();
+    if delta_spill && !pads.is_empty() && !y {
+        let candidate = |i: &Instruction| {
+            marked(i)
+                && (f.begin_va..f.end_va).contains(&i.ip())
+                && i.next_ip() <= f.end_va
+                && i.code() == iced_x86::Code::Mov_r64_rm64
+                && i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Memory
+                && i.op0_register().is_gpr64()
+                && i.op0_register() != Register::RSP
+                && i.memory_base() == Register::RSP
+                && i.memory_index() == Register::None
+                && i.segment_prefix() == Register::None
+                && !i.has_lock_prefix()
+                && !i.has_rep_prefix()
+                && !i.has_repne_prefix()
+                && !l.spin.contains(&i.ip())
+        };
+        let mut windows = f.ins.windows(2);
+        while let Some(w) = windows.next() {
+            let (a, b) = (&w[0], &w[1]);
+            if a.next_ip() == b.ip() && candidate(a) && candidate(b) {
+                pairs.insert(a.ip(), (b.ip(), gpr(a.op0_register()).unwrap().0));
+                windows.next();
+            }
+        }
+    }
     let mut errs = vec![];
     let mut prologue = String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" });
     // A dispatch through a table of addresses (`jmp [base + 8*idx]`) passes the address to the `JT` switch in `jt`.
@@ -1389,9 +1418,10 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<Strin
     } else {
         // The body takes `resume`: set when the host unwound to this frame, with the landing pad in
         // `rt_resume_va` and the registers in `c`, which the prologue loads as always.
+        let noinline = if pairs.is_empty() { "" } else { "__attribute__((noinline)) " };
         let _ = writeln!(
             l.o,
-            "static void fb_{:x}(Cpu *c, int resume) {{ {prologue};\nif (resume) switch (rt_resume_va - (u64)IMG + IMAGE_BASE) {{",
+            "static void {noinline}fb_{:x}(Cpu *c, int resume) {{ {prologue};\nif (resume) switch (rt_resume_va - (u64)IMG + IMAGE_BASE) {{",
             f.begin_va - ctx.image_base
         );
         for p in &resume_points {
@@ -1402,6 +1432,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<Strin
     let mut expect = f.begin_va;
     let fuse = fuse && simple_leaf(f, &ipset);
     let mut fused_cmp: Option<&Instruction> = None;
+    let mut delta_target = None;
     // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
     let mut spans = Vec::with_capacity(f.ins.len());
     for (n, i) in f.ins.iter().enumerate() {
@@ -1417,7 +1448,12 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<Strin
         // (an access violation has only the last spill otherwise).
         if marked(i) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
-            let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
+            if delta_target.take() == Some(i.ip()) {
+                let _ = write!(l.o, "{};\nmark_{:x}: ", l.sp(), i.ip());
+            } else {
+                let _ = write!(l.o, "{}; ", l.sp());
+            }
+            let _ = writeln!(l.o, "c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", i.ip());
         }
         let at = l.o.len();
         let lifted = if let Some(cmp) = fused_cmp.take() {
@@ -1439,6 +1475,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<Strin
         };
         let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !l.spin.contains(&i.ip());
         spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
+        // Only A's fall-through skips B's full spill, after any relaxed TSO fence on that edge.
+        if let Some(&(b, dst)) = pairs.get(&i.ip()) {
+            let _ = writeln!(l.o, "c->r[{dst}] = r{dst}; goto mark_{b:x};");
+            delta_target = Some(b);
+        }
         if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
@@ -1508,6 +1549,112 @@ mod tests {
     use super::*;
     use iced_x86::code_asm::*;
     use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
+
+    fn seh_input(ins: &[Instruction]) -> FuncIn<'_> {
+        FuncIn {
+            begin_va: 0x1000,
+            end_va: ins.last().unwrap().next_ip(),
+            ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![ins.last().unwrap().ip()],
+            entries: vec![],
+        }
+    }
+
+    #[test]
+    fn seh_pairs_are_disjoint_and_only_fallthrough_uses_the_delta() {
+        let bytes = [
+            0x4c, 0x8b, 0x24, 0x24, // A: mov r12, [rsp]
+            0x48, 0x8b, 0x4c, 0x24, 8, // B: mov rcx, [rsp+8]
+            0x48, 0x8b, 0x54, 0x24, 16, // C: mov rdx, [rsp+16]
+            0xc3, // ret
+            0xff, 0xe1, // jmp rcx
+            0xff, 0x22, // jmp [rdx]
+            0xeb, 0xef, // jmp B
+        ];
+        let ins: Vec<_> = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE).iter().collect();
+        let mut f = seh_input(&ins);
+        f.landing_pads = vec![ins[3].ip()];
+        let b = ins[1].ip();
+        for i in &ins[4..6] {
+            f.tables.insert(i.ip(), vec![b, b + 1, 0x2000]);
+        }
+        let ctx = Ctx { image_base: 0, is_func: &|_| false, saved_reads: None };
+        let (c, errors) = lift_core(&ctx, &f, false, false, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(c.starts_with("static void __attribute__((noinline)) fb_1000"));
+        assert!(c.contains("c->r[12] = r12; goto mark_1004;\nL_1004:;\nSPILL();\nmark_1004: c->rip"));
+        assert_eq!(c.matches("goto mark_").count(), 1);
+        assert!(c.contains("L_1009:;\nSPILL(); c->rip"));
+        assert_eq!(c.matches("case 0x1004ull: goto L_1004;").count(), 3); // resume, register table, address table
+        assert_eq!(c.matches("goto L_1004;").count(), 4); // also the direct jump
+        assert!(!c.contains("case 0x1005ull:"));
+        assert!(c.contains("case 0x2000ull: { SPILL(); rt_dispatch(c, r1); return; }"));
+        assert!(c.contains("default: rt_trap(\"jump table index out of range\");"));
+        assert!(c.contains("default: { SPILL(); rt_dispatch(c, jt); return; }"));
+
+        use crate::write_spill::{Mode, narrow};
+        let ordinary = "void f_42(Cpu *c) {\nSPILL(); return;\n}\n";
+        assert_eq!(narrow(&format!("{ordinary}{c}"), Mode::Check), narrow(ordinary, Mode::Check) + &c);
+    }
+
+    #[test]
+    fn seh_ineligible_loads_keep_the_old_emission() {
+        let load = &[0x48, 0x8b, 0x04, 0x24][..]; // mov rax, [rsp]
+        let decode = |bytes: &[u8]| Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).iter().collect::<Vec<_>>();
+        let ctx = Ctx { image_base: 0, is_func: &|_| false, saved_reads: None };
+        let unchanged = |f: &FuncIn, why: &str| {
+            assert_eq!(lift_core(&ctx, f, true, false, true), lift_core(&ctx, f, true, false, false), "{why}");
+        };
+        for other in [
+            &[0x48, 0x8b, 0x24, 0x24][..], // mov rsp, [rsp]
+            &[0x8b, 0x04, 0x24], // mov eax, [rsp]
+            &[0x48, 0x8b, 0x04, 0x0c], // mov rax, [rsp+rcx]
+            &[0x48, 0x8b, 0x01], // mov rax, [rcx]
+            &[0x64, 0x48, 0x8b, 0x04, 0x24], // mov rax, fs:[rsp]
+            &[0x48, 0x8b, 0xc1], // mov rax, rcx
+            &[0x48, 0x89, 0x04, 0x24], // mov [rsp], rax
+        ] {
+            for (a, b) in [(load, other), (other, load)] {
+                let ins = decode(&[a, b, &[0xc3]].concat());
+                unchanged(&seh_input(&ins), "operand");
+            }
+        }
+
+        let pair = [load, load, &[0xc3]].concat();
+        for prefix in [
+            Instruction::set_has_lock_prefix,
+            Instruction::set_has_rep_prefix,
+            Instruction::set_has_repe_prefix,
+            Instruction::set_has_repne_prefix,
+        ] {
+            let mut ins = decode(&pair);
+            prefix(&mut ins[1], true); // LOCK MOV would be rejected by the decoder.
+            unchanged(&seh_input(&ins), "prefix");
+        }
+        let ins = decode(&pair);
+        let mut f = seh_input(&ins);
+        f.end_va = ins[1].ip();
+        f.extra = vec![(f.end_va, ins[2].next_ip())];
+        unchanged(&f, "crosses into a chained part");
+        f.end_va = f.begin_va;
+        f.extra[0].0 = f.begin_va;
+        unchanged(&f, "inside a chained part");
+        f = seh_input(&ins);
+        f.landing_pads.clear();
+        unchanged(&f, "no landing pad");
+        f.landing_pads.push(f.begin_va + 1);
+        unchanged(&f, "no valid landing pad");
+        let mut ins = decode(&[load, &[0x90], load, &[0xc3]].concat());
+        unchanged(&seh_input(&ins), "intervening instruction");
+        ins.remove(1);
+        unchanged(&seh_input(&ins), "gap");
+        let ins = decode(&[load, load, &[0xeb, 0xf6, 0xc3]].concat());
+        unchanged(&seh_input(&ins), "polling loop");
+        let ins = decode(&[load, load, &[0xc5, 0xf8, 0x77, 0xc3]].concat());
+        unchanged(&seh_input(&ins), "SPILLY");
+    }
 
     #[test]
     fn cmp_jl_keeps_original_emission_when_the_leaf_or_pair_is_not_proven() {
