@@ -10,12 +10,14 @@ use std::process::Command;
 use common::{compile_arm_only, run, workdir};
 
 const TEXT: usize = 0x200;
+const DATA: usize = 0x400;
 const PDATA: usize = 0x600;
 const SOURCE: u32 = 0x1000;
 const TARGET: u32 = 0x1040;
 const OTHER: u32 = 0x1080;
 const SLOT: u32 = 0x2008;
 const TARGET_BODY: &[u8] = &[0x48, 0x89, 0xc8, 0xc3]; // mov rax, rcx; ret
+const IMPORT_DIR: usize = 0x98 + 112 + 8;
 const EXCEPTION_DIR: usize = 0x98 + 112 + 3 * 8;
 const SWITCH: &str = "BAREMETAL_LIFT_TAIL_ABI_SPILL";
 
@@ -121,6 +123,28 @@ fn tail_abi_spill_absent_and_zero_keep_the_old_c() {
 
 const FULL_TAIL: &str = "{ SPILL(); f_1040(c); return; }";
 const NARROW_TAIL: &str = "__asm__ volatile(\"\" ::: \"memory\");\n{ SPILL_CALL(); f_1040(c); return; }";
+
+#[test]
+fn tail_abi_spill_keeps_full_spill_for_import_slots() {
+    let dir = workdir("tail_abi_spill_import");
+    for slot in [SLOT, SLOT + 1] {
+        let mut data = pe(&direct(load(SOURCE, slot), SOURCE, TARGET), TARGET_BODY, &[0xc3]);
+        word(&mut data, IMPORT_DIR, 0x2040);
+        word(&mut data, IMPORT_DIR + 4, 40);
+        word(&mut data, DATA + 0x40, 0x2080); // Import lookup table.
+        word(&mut data, DATA + 0x4c, 0x20a0); // DLL name.
+        word(&mut data, DATA + 0x50, SLOT); // Import address table.
+        word(&mut data, DATA + 0x80, 0x20b0); // Hint/name entry.
+        word(&mut data, DATA + 8, 0x20b0);
+        data[DATA + 0xa0..DATA + 0xa6].copy_from_slice(b"t.dll\0");
+        data[DATA + 0xb2..DATA + 0xb8].copy_from_slice(b"alpha\0");
+        fs::write(dir.join("input.exe"), data).unwrap();
+        for split in [None, Some("20")] {
+            let c = lift(&dir, "import", Some("1"), split, &[], &[]).join("");
+            assert!(c.contains(FULL_TAIL) && !c.contains(NARROW_TAIL), "IAT load at {slot:#x}, split={split:?}");
+        }
+    }
+}
 
 #[test]
 fn tail_abi_spill_changes_only_the_proven_site() {

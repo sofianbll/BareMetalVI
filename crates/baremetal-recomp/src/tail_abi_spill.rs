@@ -53,8 +53,9 @@ impl<'a> Proof<'a> {
     }
 
     fn body(&self, meta: &Func, f: &FuncIn, entries: &HashMap<u32, Vec<u64>>) -> Option<&'a [u8]> {
+        // Only roots from group_chained reach this proof; chained parts are in f.extra.
         // Use explicit .pdata bounds with an empty unwind record, not discovery's guessed extent.
-        if meta.unwind == 0 || meta.unwind % 4 != 0 || meta.chained || self.overlaps.contains(&meta.begin)
+        if meta.unwind == 0 || meta.unwind % 4 != 0 || self.overlaps.contains(&meta.begin)
             || self.img.bytes(meta.unwind, 4)? != [1, 0, 0, 0]
             || Self::section_flags(self.img, meta.unwind..meta.unwind.checked_add(4)?).is_none()
             || !f.extra.is_empty() || !f.landing_pads.is_empty() || !f.tables.is_empty()
