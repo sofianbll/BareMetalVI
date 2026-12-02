@@ -34,6 +34,7 @@ mod window;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use baremetal_core::switches::{self, Switch, ValueEvidence};
 use clap::{Parser, Subcommand, ValueEnum};
 use console::{Console, ConsoleRequest};
 
@@ -336,9 +337,58 @@ fn old_switch_names() {
     }
 }
 
+// Replay only the runtime's own pure parsers. `unset` means no override, not the title's default.
+// The loader reports whether patching succeeded; that does not change precompiled code.
+fn observed_resolution_value(switch: &Switch, value: Option<&str>) -> Option<ValueEvidence> {
+    use baremetal_loader::resolution::{parse_output, parse_render_scale};
+
+    let accepted = if switch.name == switches::OUTPUT.name {
+        value.and_then(parse_output).map(|(w, h)| format!("{w}x{h}"))
+    } else if switch.name == switches::RENDER_SCALE.name {
+        value.and_then(parse_render_scale).map(|scale| scale.to_string())
+    } else {
+        return None;
+    };
+    Some(match accepted {
+        Some(value) => ValueEvidence::Accepted(value),
+        None => ValueEvidence::Default("unset".into()),
+    })
+}
+
+#[test]
+fn resolution_evidence_reuses_the_runtime_parsers() {
+    for (switch, input, expected) in [
+        (
+            switches::OUTPUT,
+            " 2560X1440 ",
+            ValueEvidence::Accepted("2560x1440".into()),
+        ),
+        (
+            switches::OUTPUT,
+            "1600x900",
+            ValueEvidence::Default("unset".into()),
+        ),
+        (
+            switches::RENDER_SCALE,
+            "0.750",
+            ValueEvidence::Accepted("0.75".into()),
+        ),
+        (
+            switches::RENDER_SCALE,
+            "1.5",
+            ValueEvidence::Default("unset".into()),
+        ),
+    ] {
+        assert_eq!(
+            observed_resolution_value(&switch, Some(input)),
+            Some(expected)
+        );
+    }
+}
+
 fn main() -> Result<()> {
     old_switch_names();
-    baremetal_core::logging::init("info");
+    let log_evidence = baremetal_core::logging::init_with_evidence("info");
     #[cfg(target_os = "macos")]
     open_files::raise();
     #[cfg(target_os = "macos")]
@@ -437,6 +487,8 @@ fn main() -> Result<()> {
             headless,
             title_args,
         } => {
+            switches::log_supplied(observed_resolution_value);
+            switches::LOG.report_value(&log_evidence);
             let code = run::run(
                 &exe,
                 unimplemented,
