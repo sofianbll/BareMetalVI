@@ -51,6 +51,8 @@ super::switches! {
         "Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
         "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
+    LIFT_SEH_DELTA_SPILL: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 spills only the changed register between pairs of stack loads at SEH marks (#745, expires 14 days after merge)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
         "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
     LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
