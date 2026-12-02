@@ -216,6 +216,7 @@ static FACTORY_FUNCTIONS: Table<32> = {
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Mode {
     width: u32,
     height: u32,
@@ -227,14 +228,48 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+type ModeTrace = (u32, u32, u32, Option<Mode>);
+
+fn mode_changed(previous: &mut Option<ModeTrace>, current: ModeTrace) -> bool {
+    if *previous == Some(current) {
+        return false;
+    }
+    *previous = Some(current);
+    true
+}
+
+fn trace_modes(format: u32, flags: u32, capacity: u32, phase: usize, mode: Option<Mode>) {
+    use std::sync::Mutex;
+    if !tracing::enabled!(target: "baremetal_display", tracing::Level::INFO) {
+        return;
+    }
+    // Count-only and fill calls often alternate. Keep their states separately.
+    static LAST: Mutex<[Option<ModeTrace>; 3]> = Mutex::new([None; 3]);
+    if !mode_changed(
+        &mut LAST.lock().unwrap_or_else(|e| e.into_inner())[phase],
+        (format, flags, capacity, mode),
+    ) {
+        return;
+    }
+    let phase = ["count", "more-data", "modes"][phase];
+    tracing::info!(
+        target: "baremetal_display",
+        phase, requested_format = format, requested_flags = flags, capacity,
+        width = mode.map(|m| m.width), height = mode.map(|m| m.height),
+        refresh_numerator = mode.map(|m| m.refresh[0]), refresh_denominator = mode.map(|m| m.refresh[1]),
+        returned_format = mode.map(|m| m.format),
+        "observability: display DXGI modes"
+    );
+}
+
 /// The console's mode list: one 4K mode at 60 Hz (the title looks
 /// for a 120 Hz one to allow 120 Hz frame intervals).
 /// shortcut: fixed mode, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
-    _format: u32,
-    _flags: u32,
+    format: u32,
+    flags: u32,
     count: *mut u32,
     out: *mut Mode,
 ) -> HRESULT {
@@ -244,11 +279,14 @@ extern "system" fn modes(
     };
     if out.is_null() {
         *count = 1;
+        trace_modes(format, flags, 0, 0, None);
         return S_OK;
     }
     if *count < 1 {
+        trace_modes(format, flags, *count, 1, None);
         return MORE_DATA;
     }
+    let capacity = *count;
     *count = 1;
     let mode = Mode {
         width: 3840,
@@ -261,6 +299,7 @@ extern "system" fn modes(
     };
     // SAFETY: checked non-null; room for `count` >= 1 modes.
     unsafe { out.write(mode) };
+    trace_modes(format, flags, capacity, 2, Some(mode));
     S_OK
 }
 
@@ -277,6 +316,16 @@ static OUTPUT_FUNCTIONS: Table<32> = {
 mod tests {
     use super::*;
     use crate::object::{E_NOINTERFACE, slot};
+
+    #[test]
+    fn display_trace_deduplicates_mode_queries_by_their_phase() {
+        let mut count = None;
+        let mut fill = None;
+        assert!(mode_changed(&mut count, (28, 1, 0, None)));
+        assert!(mode_changed(&mut fill, (28, 1, 1, None)));
+        assert!(!mode_changed(&mut count, (28, 1, 0, None)));
+        assert!(mode_changed(&mut count, (28, 2, 0, None)));
+    }
 
     type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
     type Get = extern "system" fn(This, *mut This) -> HRESULT;

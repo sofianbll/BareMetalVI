@@ -23,6 +23,9 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+mod display_trace;
+use display_trace::{DrawableGeometry, PassTrace};
+
 /// Draws a texture over the whole target. Compiled by Metal's own compiler at run time (this is
 /// the one shader of the backend that is not converted DXIL).
 const SHADER: &str = r#"
@@ -76,14 +79,20 @@ pub fn set_window_hidden(hidden: bool) {
 struct AcquisitionLayer(Retained<CAMetalLayer>);
 // SAFETY: the retained layer is used only for thread-safe drawable acquisition on the worker.
 unsafe impl Send for AcquisitionLayer {}
-struct Drawable(Retained<ProtocolObject<dyn CAMetalDrawable>>);
+struct Drawable {
+    metal: Retained<ProtocolObject<dyn CAMetalDrawable>>,
+    requested_size: Option<CGSize>,
+}
 // SAFETY: Metal drawables may cross rendering threads; the channel transfers ownership.
 unsafe impl Send for Drawable {}
 
 impl AcquisitionLayer {
     fn next(&self) -> Option<Drawable> {
         let _drawable = Timer::new(Metric::Drawable);
-        self.0.nextDrawable().map(Drawable)
+        // Pair the configured size at acquisition with the returned texture, not the current layer.
+        let requested_size = tracing::enabled!(target: "baremetal_display", tracing::Level::INFO)
+            .then(|| self.0.drawableSize());
+        self.0.nextDrawable().map(|metal| Drawable { metal, requested_size })
     }
 }
 
@@ -124,6 +133,7 @@ pub struct Surface {
     frames: std::cell::Cell<u64>,
     /// `BAREMETAL_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
+    display_trace: RefCell<PassTrace>,
 }
 
 /// `BAREMETAL_COUNT_GREEN=1`: each presented frame has nine pixels (a 3 by 3 grid at a quarter, a
@@ -268,6 +278,17 @@ impl Metal {
             width: width as f64,
             height: height as f64,
         });
+        if tracing::enabled!(target: "baremetal_display", tracing::Level::INFO) {
+            let configured = layer.drawableSize();
+            tracing::info!(
+                target: "baremetal_display",
+                requested_width = width,
+                requested_height = height,
+                configured_width = configured.width,
+                configured_height = configured.height,
+                "observability: display Metal layer created"
+            );
+        }
         // SAFETY: a plain BOOL property of CAMetalLayer.
         let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
         Layer(layer)
@@ -366,6 +387,7 @@ impl PresentBackend for Metal {
             last: RefCell::default(),
             frames: Default::default(),
             green: Default::default(),
+            display_trace: Default::default(),
         })
     }
 
@@ -403,7 +425,7 @@ impl PresentBackend for Metal {
         if !surface.acquiring.replace(true) {
             surface.acquisition.send(hdr).map_err(|_| "drawable worker stopped")?;
         }
-        let drawable = match surface.drawables.try_recv() {
+        let Drawable { metal: drawable, requested_size } = match surface.drawables.try_recv() {
             Ok(result) => {
                 surface.acquiring.set(false);
                 let (acquired_hdr, drawable) = result?;
@@ -412,7 +434,7 @@ impl PresentBackend for Metal {
                     // drawable; the next poll requests the source's current color mode.
                     return Ok(false);
                 }
-                drawable.ok_or("no drawable")?.0
+                drawable.ok_or("no drawable")?
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
             Err(_) => return Err("drawable worker stopped".into()),
@@ -420,6 +442,7 @@ impl PresentBackend for Metal {
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
             let target = drawable.texture();
+            let target_format = target.pixelFormat();
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
             let src = first.view_without_srgb(self);
@@ -432,15 +455,19 @@ impl PresentBackend for Metal {
             // The pipelines are made before the encoder: one that fails returns with no encoder
             // open (#477). The guard ends the encoder on any other way out.
             let states = (0..sources.len())
-                .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
+                .map(|i| pipeline(self, surface, target_format, i > 0))
                 .collect::<Result<Vec<_>, _>>()?;
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             let e = Encoding::new(
                 cb.renderCommandEncoderWithDescriptor(&pass)
                     .ok_or("no render encoder")?,
             );
+            let mut display_trace = requested_size.map(|size| (size, surface.display_trace.borrow_mut()));
             for (i, (source, state)) in sources.iter().zip(&states).enumerate() {
                 let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
+                if let Some((_, trace)) = &mut display_trace {
+                    trace.pending_planes.push([view.width(), view.height(), view.pixelFormat().0]);
+                }
                 e.setRenderPipelineState(state);
                 // SAFETY: slot 0 of the fragment stage takes the source texture.
                 unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
@@ -475,6 +502,35 @@ impl PresentBackend for Metal {
             }
             crate::frame_completion::track(&cb);
             cb.commit();
+            if let Some((size, mut trace)) = display_trace {
+                let [width, height] = [target.width(), target.height()];
+                let geometry = DrawableGeometry {
+                    requested: [size.width.to_bits(), size.height.to_bits()],
+                    size: [width, height],
+                    format: target_format.0,
+                    hdr,
+                };
+                if trace.submitted(geometry) {
+                    // This pass sets no explicit viewport and samples the entire source view.
+                    let source_rects: Vec<_> = trace.planes.iter().map(|&[w, h, _]| [0, 0, w, h]).collect();
+                    let scaled_planes: Vec<_> = trace.planes.iter().map(|&[w, h, _]| (w, h) != (width, height)).collect();
+                    tracing::info!(
+                        target: "baremetal_display",
+                        requested_width = size.width,
+                        requested_height = size.height,
+                        drawable_width = width,
+                        drawable_height = height,
+                        drawable_format = target_format.0,
+                        hdr,
+                        planes = ?trace.planes,
+                        ?source_rects,
+                        ?scaled_planes,
+                        destination_rect = ?[0, 0, width, height],
+                        viewport = ?[0.0, 0.0, width as f64, height as f64, 0.0, 1.0],
+                        "observability: display Metal present submitted"
+                    );
+                }
+            }
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
                 if let Some((buf, bgra)) = probe {

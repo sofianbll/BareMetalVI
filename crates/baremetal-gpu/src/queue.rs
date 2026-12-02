@@ -10,6 +10,9 @@ use crate::clock;
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(target_os = "macos")]
+mod display_trace;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -542,6 +545,9 @@ fn planes_shown(want: Option<usize>, planes: usize) -> Vec<usize> {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+const MAX_PRESENT_PLANES: usize = 4;
+
 /// Every plane's resources. Only the start of a plane description is
 /// known (token, count, resources), so the planes after the first are
 /// found by their stride: the first offset past the first plane where the
@@ -578,7 +584,7 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
             .step_by(8)
             .find(|&o| read_u64(base + o) == Some(token) && list(base + o).is_some())
     {
-        for k in 1..planes.min(4) as usize {
+        for k in 1..planes.min(MAX_PRESENT_PLANES as u32) as usize {
             match list(base + k * stride) {
                 Some(r) => all.push(r),
                 None => break,
@@ -771,8 +777,9 @@ extern "system" fn present(
         baremetal_platform::thread::promote_frame_thread();
         let found = plane_resources(planes, plane_parameters);
         let want = std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok());
-        let shown: Vec<This> =
-            planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
+        let selected = planes_shown(want, found.len());
+        display_trace::present(frame, planes, &found, &selected, want);
+        let shown: Vec<This> = selected.into_iter().filter_map(|i| found[i].first().copied()).collect();
         let mut token = [0u8; 8];
         let token = if !found.is_empty()
             && (baremetal_metal::frame_time::enabled()
