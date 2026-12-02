@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -23,8 +23,6 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 // `host_posix`'s `WaitForSingleObject`.
 #[cfg(not(windows))]
 use crate::host_posix::{CloseHandle, CreateEventW, SetEvent};
-#[cfg(not(windows))]
-type HANDLE = *mut c_void;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -71,7 +69,7 @@ pub struct ConnectInput {
 #[repr(C)]
 pub struct ConnectOutput {
     memory: *mut c_void,
-    result_event: HANDLE,
+    result_event: *mut c_void,
 }
 
 /// What every command starts with, and what its result echoes.
@@ -133,7 +131,7 @@ unsafe impl Send for ApuResult {}
 pub struct Connection {
     memory: *mut u8,
     layout: Layout,
-    event: HANDLE,
+    event: *mut c_void,
     options: u32,
     per_stream: u32,
     state: Mutex<State>,
@@ -189,8 +187,11 @@ pub extern "system" fn XApuConnect(
         return E_OUTOFMEMORY;
     }
     let event = if input.options & RESULT_EVENT != 0 {
+        #[cfg(windows)]
         // SAFETY: plain auto-reset event, no name.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        #[cfg(not(windows))]
+        let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
         if event.is_null() {
             // SAFETY: allocated above with `layout`.
             unsafe { std::alloc::dealloc(memory, layout) };
@@ -239,8 +240,11 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
     if !connection.event.is_null() {
+        #[cfg(windows)]
         // SAFETY: our event.
         unsafe { CloseHandle(connection.event) };
+        #[cfg(not(windows))]
+        CloseHandle(connection.event);
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
@@ -323,8 +327,11 @@ pub extern "system" fn XApuEnqueueCommand(
         unsafe { total.write(state.commands) };
     }
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
+        #[cfg(windows)]
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
+        #[cfg(not(windows))]
+        SetEvent(connection.event);
     }
     S_OK
 }

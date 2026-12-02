@@ -175,6 +175,36 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    Segments => ("segments", Ms),
+    Drain => ("drain", Ms),
+    NoteWritten => ("note_written", Ms),
+    Typed => ("typed", Ms),
+    Args => ("args", Ms),
+    MemoryTable => ("memory_table", Ms),
+    MemoryTables => ("memory_tables", Count),
+    MoreRecords => ("more_records", Ms),
+    Texbuf => ("texbuf", Ms),
+    FrameCpuLead => ("frame_cpu_lead", Count),
+    FrameAdmitted => ("frame_admitted", Count),
+    FrameRetired => ("frame_retired", Count),
+    FrameAdmissionFull => ("frame_admission_full", Count),
+    FrameAdmission => ("frame_admission", Ms),
+    FrameInputSamples => ("frame_input_samples", Count),
+    FrameInputToPresent => ("input_to_cpu_present", Ms),
+    PacketPrep => ("packet_prep", Ms),
+    PacketCommands => ("packet_commands", Count),
+    // #745 C4.1: Metal's allocated memory at the frame's largest commit, and the CPU copies to
+    // and from private render targets (`BAREMETAL_PRIVATE_TARGETS`), which wait for a blit.
+    AllocMib => ("alloc_mib", Count),
+    PrivateStage => ("private_stage", Ms),
+    PrivateStages => ("private_stages", Count),
+    // #745 C5.1: compute passes encoded on a second queue (`BAREMETAL_SIDE_QUEUE`).
+    SidePasses => ("side_passes", Count),
+    // #745 C1.2: render pass boundaries between draws on the same texture levels through
+    // different view objects (one pass with `BAREMETAL_MERGE_SAME_TARGETS=1`), and render passes
+    // on the targets of the render pass before them with other passes between.
+    RpSameSubresource => ("rp_same_subresource", Count),
+    RpRepeatTargets => ("rp_repeat_targets", Count),
 }
 
 impl Metric {
@@ -679,5 +709,31 @@ mod tests {
         assert!(near(sched, 2.0), "{sched}");
         assert!(near(lat, 5.0), "{lat}");
         assert_eq!(idle_split(&mut []), [0.0; 4]);
+    }
+
+    #[test]
+    fn submission_prep_timers_read_no_clock_and_stay_zero_with_tracing_off() {
+        if enabled() {
+            return; // Run with BAREMETAL_TRACE_FRAME_TIME set: nothing to check.
+        }
+        use Metric::*;
+        let timed = [
+            Segments,
+            Drain,
+            NoteWritten,
+            Typed,
+            Args,
+            MoreRecords,
+            Texbuf,
+        ];
+        for metric in timed {
+            assert!(Timer::new(metric).started().is_none());
+        }
+        let table = Timer::counted(MemoryTable, MemoryTables);
+        assert!(table.started().is_none());
+        drop(table);
+        for metric in timed.into_iter().chain([MemoryTable, MemoryTables]) {
+            assert_eq!(TOTAL.values[metric as usize].load(Relaxed), 0);
+        }
     }
 }

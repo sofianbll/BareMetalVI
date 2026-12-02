@@ -450,6 +450,10 @@ impl<B: GraphicsBackend> Default for FastState<B> {
 }
 
 impl<B: GraphicsBackend> FastState<B> {
+    pub(super) fn has_packet_commands(&self) -> bool {
+        !self.cmds.is_empty()
+    }
+
     pub(super) fn segment_has_cmds(&self, segment: usize) -> bool {
         self.cmds.iter().rev().take_while(|(s, _, _)| *s >= segment).any(|(s, _, _)| *s == segment)
     }
@@ -627,7 +631,7 @@ pub(super) fn build_segments(
     out
 }
 
-/// Scans `lists` and any held segments for heap-reading draws without materialising or cloning
+/// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
 pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
@@ -644,18 +648,21 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
         }
         scan.visit_native_list(t, &l.list);
         for (_, _, fcmd) in &l.fast.cmds {
-            let FastCmd::Draw {
-                binding: Some(b_arc),
-                scalars,
-                tables,
-                heaps: (Some(h_slot), _),
-                indirect,
-                ..
-            } = fcmd
-            else {
-                continue;
+            let (b, scalars, tables, h_slot, indirect, dispatch) = match fcmd {
+                FastCmd::Draw {
+                    binding: Some(b_arc),
+                    scalars,
+                    tables,
+                    heaps: (Some(h_slot), _),
+                    indirect,
+                    ..
+                } => (&**b_arc.get(t), scalars, tables, h_slot, indirect, false),
+                FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h_slot), _), indirect, .. } => {
+                    let Some(b) = &pso.get(t).binding else { continue };
+                    (b, scalars, tables, h_slot, indirect, true)
+                }
+                _ => continue,
             };
-            let b = b_arc.get(t);
             if !super::textures::bake::is_heap_draw(b) {
                 continue;
             }
@@ -673,13 +680,12 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                     root_scratch.push(r.clone());
                 }
             }
-            scan.visit_draw(
-                t,
-                b,
-                heap,
-                slots.iter().copied().zip(root_scratch.iter()),
-                *indirect,
-            );
+            let roots = slots.iter().copied().zip(root_scratch.iter());
+            if dispatch {
+                scan.visit_dispatch(t, b, heap, roots, *indirect);
+            } else {
+                scan.visit_draw(t, b, heap, roots, *indirect);
+            }
         }
     }
     let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();

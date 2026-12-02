@@ -23,7 +23,7 @@ pub struct Metal {
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
-    pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -42,6 +42,8 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// Fold a full clear into the next render pass when the attachments and ordering permit it.
+    pub(crate) fold_render_clears: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -53,6 +55,10 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
+    /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
+    pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
+    /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
+    pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -91,6 +97,53 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
+    /// are made with private storage, which the GPU may keep compressed; 0 keeps shared storage.
+    pub(crate) private_targets: usize,
+    /// The queue of the blits that copy the CPU's bytes to and from private textures, made at the
+    /// first such copy.
+    pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): the programs (hex hashes, lower case) whose compute
+    /// passes run on a second queue of the submitting queue until the next barrier.
+    pub(crate) side_programs: Vec<String>,
+    /// The second queue of each queue that moved a pass there, by the first queue's pointer.
+    pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
+    /// Compute passes moved to a second queue so far.
+    pub(crate) side_moves: std::cell::Cell<u64>,
+}
+
+/// `BAREMETAL_PRIVATE_TARGETS`: the narrowest colour render target made private, 0 for none.
+/// A value that is not a whole number counts as 0, with a warning.
+fn private_targets() -> usize {
+    let Ok(raw) = baremetal_core::switches::PRIVATE_TARGETS.var() else {
+        return 0;
+    };
+    let width = raw.trim().parse::<usize>().unwrap_or_else(|_| {
+        tracing::warn!(value = %raw, "BAREMETAL_PRIVATE_TARGETS is not a whole number: off");
+        0
+    });
+    if width > 0 {
+        tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
+    }
+    width
+}
+
+/// `BAREMETAL_SIDE_QUEUE`: the hex hashes listed, lower case; none when unset or empty.
+fn side_programs() -> Vec<String> {
+    let Ok(raw) = baremetal_core::switches::SIDE_QUEUE.var() else {
+        return Vec::new();
+    };
+    let list: Vec<String> = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|h| h.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|h| h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    if !list.is_empty() {
+        tracing::info!(programs = ?list, "metal: compute passes of these programs run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE)");
+    } else if !raw.trim().is_empty() {
+        tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
+    }
+    list
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -430,7 +483,7 @@ pub struct Buffer {
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
+    pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
         (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
     >>,
 }
@@ -489,9 +542,8 @@ fn physical_memory() -> u64 {
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
 /// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in the title's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
-/// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
-/// resident for the whole process, which on an 18 GB Mac preceded
-/// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
+/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced.
+/// Adding a pool set to each queue pins title memory alongside the descriptor heaps.
 ///
 /// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
 /// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
@@ -508,7 +560,7 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
-        Some(_) => (supported, supported),
+        Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
 }
@@ -529,7 +581,7 @@ impl Metal {
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
-        let asked = std::env::var("BAREMETAL_METAL_RESIDENCY_SETS").ok();
+        let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -586,9 +638,12 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
-            ambient: Default::default(),
+            ambient: std::cell::RefCell::new(crate::gfx::ambient::Ambient::new()),
+            metalfx: Default::default(),
+            metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
@@ -605,6 +660,11 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            private_targets: private_targets(),
+            stage_queue: Default::default(),
+            side_programs: side_programs(),
+            sides: Default::default(),
+            side_moves: Default::default(),
         })
     }
 
@@ -635,6 +695,25 @@ impl Metal {
     pub(crate) fn with_pass_timing(mut self) -> Metal {
         self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
         self
+    }
+
+    /// Colour render targets at least `width` pixels wide in private storage (0: none), whatever
+    /// `BAREMETAL_PRIVATE_TARGETS` says.
+    pub fn with_private_targets(mut self, width: usize) -> Metal {
+        self.private_targets = width;
+        self
+    }
+
+    /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
+    /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
+    pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {
+        self.side_programs = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
+        self
+    }
+
+    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
+    pub fn side_passes(&self) -> u64 {
+        self.side_moves.get()
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
@@ -1152,7 +1231,9 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some()
+            || !self.side_programs.is_empty()
+        {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -1384,6 +1465,51 @@ mod tests {
         }
     }
 
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for
+    /// runs on a second queue, beside that pass; the pass after the next barrier reads what it
+    /// wrote, and the submission's fence signal follows it too.
+    #[test]
+    fn a_pass_on_the_second_queue_is_done_by_the_next_barrier() {
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+        let Some(m) = backend() else { return };
+        let m = m.with_side_queue(&["00000000C51C51C5"]);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        m.name_pipeline(&p, "compute 00000000c51c51c5 by thread counts");
+        let mem = Mem::new(&m);
+        for round in 0..8u32 {
+            mem.set(0, |i| i as u32 + round);
+            mem.set(1, |_| 0);
+            mem.set(2, |_| 0);
+            // b = 2a + 1, moved: the next pass is in its wave.
+            let moved = [step(&m, &p, &mem, (0, 1), (2, 1))];
+            // c = 5a, beside it on the first queue; stays, a barrier follows it.
+            let beside = [Dispatch { barrier_before: false, ..step(&m, &p, &mem, (0, 2), (5, 0)) }];
+            // c = 3b, after the barrier.
+            let after = [step(&m, &p, &mem, (1, 2), (3, 0))];
+            // b = b * 1, alone at the end: nothing after it to run beside, so it stays.
+            let last = [step(&m, &p, &mem, (1, 1), (1, 0))];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Compute(&moved), Pass::Compute(&beside), Pass::Compute(&after), Pass::Compute(&last)],
+                    signals: &[(&done, u64::from(round) + 1)],
+                },
+            )
+            .unwrap();
+            assert!(m.wait(&done, u64::from(round) + 1, 5000), "round {round} did not complete");
+            for j in 0..N {
+                let a = j as u32 + round;
+                assert_eq!(mem.get(1, j), 2 * a + 1, "round {round}: b[{j}]");
+                assert_eq!(mem.get(2, j), 3 * (2 * a + 1), "round {round}: c[{j}] read b before the second queue wrote it");
+            }
+        }
+        assert_eq!(m.side_passes(), 8, "one pass a round moves");
+    }
+
     /// The D3D12 pattern of the title: queue A dispatches and signals fence N; queue B waits for N
     /// and dispatches over the same memory; the CPU waits. B is submitted first, so it is the fence
     /// and not the submission order that makes the result right.
@@ -1505,7 +1631,7 @@ mod tests {
 
     /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB) and the
     /// pool's queue set only from 48 GiB, `heap` forces the heaps' sets alone on any Mac, `0` names
-    /// everything per encoder and `1` adds the pool's queue set.
+    /// everything per encoder and `1` adds the pool's queue set above 16 GiB.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
@@ -1516,7 +1642,8 @@ mod tests {
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
-        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, true));
+        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
     }
 

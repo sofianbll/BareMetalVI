@@ -646,6 +646,8 @@ pub struct StencilState {
 /// Rasterizer state beyond culling (`D3D12_RASTERIZER_DESC`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Raster {
+    /// Use fragment alpha when determining sample coverage.
+    pub alpha_to_coverage: bool,
     pub front_ccw: bool,
     pub wireframe: bool,
     pub depth_clip: bool,
@@ -656,6 +658,7 @@ pub struct Raster {
 impl Default for Raster {
     fn default() -> Self {
         Raster {
+            alpha_to_coverage: false,
             front_ccw: false,
             wireframe: false,
             depth_clip: true,
@@ -881,16 +884,14 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// One mip at slice 0 of a plane of a depth texture to (`to_texture`) or from a buffer, in
-    /// rows of `row_pitch` bytes: the depth plane as the texture has it (32-bit floats, or 16-bit
-    /// normalised values), or with `stencil` the 8-bit stencil plane of a format that has one.
-    /// How the native host moves a depth texture's contents to and from its writable twin.
+    /// One mip at slice 0 between a depth texture and its writable colour twin.
+    /// The backend supplies scratch storage for the plane's packed rows.
     CopyDepthPlane {
         texture: &'a B::Texture,
+        color: &'a B::Texture,
         mip: usize,
         stencil: bool,
         to_texture: bool,
-        buffer: (&'a B::Buffer, *const u8),
         size: [usize; 2],
         row_pitch: usize,
     },
@@ -940,9 +941,25 @@ pub enum AmbientConstants {
     VolumeScale([u32; 1]),
 }
 
+/// MetalFX temporal upscaling at the title's FidelityFX upscaler (#745): the inputs FidelityFX
+/// read, its output, that frame's jitter (render pixels) and history reset, and whether MetalFX's
+/// output replaces FidelityFX's (`BAREMETAL_UPSCALER=9`) or is compared with it (`9-check`).
+pub struct UpscalePass<T> {
+    pub color: T,
+    pub depth: T,
+    pub motion: T,
+    pub output: T,
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    pub replace: bool,
+    /// FidelityFX's own dispatches were left out this frame: only MetalFX writes the output.
+    pub left_out: bool,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
+    Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
@@ -1026,6 +1043,12 @@ pub trait GraphicsBackend: ResourceBackend {
     /// unordered access views (light volumes rasterized into a buffer of light masks, say). The
     /// default says no: such a draw is dropped.
     fn render_pipeline_targetless(&self, _p: &Self::RenderPipeline) -> bool {
+        false
+    }
+    /// Whether attaching `a` and attaching `b` to a render pass write the same texels in the same
+    /// format: one texture object, or two views of one texture over the same levels and slices
+    /// (#745 C1.2). The default compares nothing and says no.
+    fn same_attachment(&self, _a: &Self::Texture, _b: &Self::Texture) -> bool {
         false
     }
 }
