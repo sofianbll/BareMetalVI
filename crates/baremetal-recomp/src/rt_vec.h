@@ -29,7 +29,7 @@ static inline X128 ldx64(const u8 *p) { X128 r = xz(); r.q[0] = ld64(p); return 
 FB(add, +) FB(sub, -) FB(mul, *) FB(div, /)
 /* x86 min/max return the second operand when either is NaN or both are equal. */
 #define FM(nm, op) \
-  static inline X128 h_v##nm##ps(X128 a, X128 b) { X128 r; LP(4) r.f[k] = a.f[k] op b.f[k] ? a.f[k] : b.f[k]; return r; } \
+  static inline X128 RT_NH(h_v##nm##ps)(X128 a, X128 b) { X128 r; LP(4) r.f[k] = a.f[k] op b.f[k] ? a.f[k] : b.f[k]; return r; } \
   static inline X128 h_v##nm##pd(X128 a, X128 b) { X128 r; LP(2) r.g[k] = a.g[k] op b.g[k] ? a.g[k] : b.g[k]; return r; } \
   static inline X128 h_v##nm##ss(X128 a, X128 b) { a.f[0] = a.f[0] op b.f[0] ? a.f[0] : b.f[0]; return a; } \
   static inline X128 h_v##nm##sd(X128 a, X128 b) { a.g[0] = a.g[0] op b.g[0] ? a.g[0] : b.g[0]; return a; }
@@ -302,7 +302,7 @@ static inline Y h_vpermq(Y a, int m) {
   return r;
 }
 /* vpermd/vpermps: idx first, then the table. */
-static inline Y h_vpermd(Y idx, Y t) {
+static inline Y RT_NH(h_vpermd)(Y idx, Y t) {
   u32 d[8]; memcpy(d, &t.l, 16); memcpy(d + 4, &t.h, 16); Y r;
   LP(4) { r.l.d[k] = d[idx.l.d[k] & 7]; r.h.d[k] = d[idx.h.d[k] & 7]; }
   return r;
@@ -559,6 +559,14 @@ RT_NHI X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   }
 NH_FB(add, vaddq_f32) NH_FB(sub, vsubq_f32) NH_FB(mul, vmulq_f32) NH_FB(div, vdivq_f32) NH_FB(hadd, vpaddq_f32)
 
+/* min/max ps: a op b ? a : b, as the scalar helper. The compare is false for a NaN lane, which then takes b. */
+#define NH_FM(nm, vcmp) \
+  RT_NHI X128 h_v##nm##ps(X128 a, X128 b) { \
+    float32x4_t va = nh_x2f(a), vb = nh_x2f(b); \
+    return nh_f2x(vbslq_f32(vcmp(va, vb), va, vb)); \
+  }
+NH_FM(min, vcltq_f32) NH_FM(max, vcgtq_f32)
+
 /* cmpps: ordered compares are false for NaN lanes, as the C comparisons in cmp_pred. */
 RT_NHI X128 h_vcmpps(X128 a, X128 b, int p) {
   float32x4_t va = nh_x2f(a), vb = nh_x2f(b);
@@ -593,6 +601,15 @@ RT_NHI X128 h_vblendvps(X128 a, X128 b, X128 m) {
 RT_NHI X128 h_vpackssdw(X128 a, X128 b) {
   int16x8_t r = vcombine_s16(vqmovn_s32(vreinterpretq_s32_u32(nh_x2u(a))), vqmovn_s32(vreinterpretq_s32_u32(nh_x2u(b))));
   X128 x; memcpy(&x, &r, 16); return x;
+}
+/* vpermd/vpermps: tbl over the 32-byte table; each dword index (low 3 bits) becomes its four byte offsets. */
+RT_NHI uint8x16_t nh_permd_idx(X128 i) {
+  return vreinterpretq_u8_u32(vmlaq_u32(vdupq_n_u32(0x03020100u), vandq_u32(nh_x2u(i), vdupq_n_u32(7)), vdupq_n_u32(0x04040404u)));
+}
+RT_NHI Y h_vpermd(Y idx, Y t) {
+  uint8x16x2_t tb = { { x2v(t.l), x2v(t.h) } };
+  Y r; r.l = v2x(vqtbl2q_u8(tb, nh_permd_idx(idx.l))); r.h = v2x(vqtbl2q_u8(tb, nh_permd_idx(idx.h)));
+  return r;
 }
 /* cvtps2ph in the current rounding mode (imm bit 2) or nearest-even: fcvtn rounds as the scalar fcvt does. */
 RT_NHS X128 nh_vcvtps2ph_slow(X128 a, int imm) { return h_vcvtps2ph_scalar(a, imm); }
