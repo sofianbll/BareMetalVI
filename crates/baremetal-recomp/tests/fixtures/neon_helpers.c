@@ -87,6 +87,8 @@ __attribute__((noinline)) static void float_round(long iters) {
     for (int p = 0; p < 32; p++) check(7, "vcmpps", h_vcmpps(a, b, p), h_vcmpps_scalar(a, b, p), in, 2, p);
     for (int i = 0; i < 8; i++) check(8, "vcvtps2ph", h_vcvtps2ph(a, i), h_vcvtps2ph_scalar(a, i), in, 1, i);
     check(9, "vblendvps", h_vblendvps(a, b, c), h_vblendvps_scalar(a, b, c), in, 3, 0);
+    check(10, "vminps", h_vminps(a, b), h_vminps_scalar(a, b), in, 2, 0);
+    check(11, "vmaxps", h_vmaxps(a, b), h_vmaxps_scalar(a, b), in, 2, 0);
     X128 ad = vec_d(), bd = vec_d(), cd = (it & 3) == 3 ? cancel_d(ad, bd) : vec_d();
     X128 ind[4] = { ad, bd, cd, d };
     for (int m = 0; m < 4; m++) {
@@ -110,6 +112,13 @@ int main(int argc, char **argv) {
     X128 in[3] = { a, b, c };
     for (int m = 0; m < 4; m++) check(14, "fma_pd", h_fma_pd(a, b, c, m & 1, m >> 1), h_fma_pd_scalar(a, b, c, m & 1, m >> 1), in, 3, m);
   }
+  /* min/max: every ordered pair of edge values, in every lane. */
+  for (unsigned i = 0; i < NEF; i++) for (unsigned j = 0; j < NEF; j++) {
+    X128 a, b; for (int l = 0; l < 4; l++) { a.d[l] = edge_f[i]; b.d[l] = edge_f[(j + l) % NEF]; }
+    X128 in[2] = { a, b };
+    check(10, "vminps", h_vminps(a, b), h_vminps_scalar(a, b), in, 2, 0);
+    check(11, "vmaxps", h_vmaxps(a, b), h_vmaxps_scalar(a, b), in, 2, 0);
+  }
   /* pshufb: every index byte in every position, then random tables and indices. */
   for (int v = 0; v < 256; v++) {
     X128 a = vec_f(), b; for (int k = 0; k < 16; k++) b.b[k] = (u8)(v + 37 * k);
@@ -124,6 +133,13 @@ int main(int argc, char **argv) {
     X128 inp[2] = { p, q };
     check(17, "vpackssdw", h_vpackssdw(p, q), h_vpackssdw_scalar(p, q), inp, 2, 0);
     check(9, "vblendvps", h_vblendvps(a, c, b), h_vblendvps_scalar(a, c, b), in, 2, 0);
+    /* vpermd: the whole index dword is random, so the bits above the low 3 must be ignored. */
+    Y yi = { vec_f(), b }, yt = { c, vec_f() };
+    if (it & 1) for (int k = 0; k < 4; k++) { yi.l.d[k] &= 7; yi.h.d[k] = (yi.h.d[k] & 7) | (next32() & 0xfffffff8u); }
+    Y pf = h_vpermd(yi, yt), ps = h_vpermd_scalar(yi, yt);
+    X128 iny[4] = { yi.l, yi.h, yt.l, yt.h };
+    check(18, "vpermd", pf.l, ps.l, iny, 4, 0);
+    check(18, "vpermd", pf.h, ps.h, iny, 4, 1);
   }
   /* The float checks under each FPCR setting: default, the three other rounding modes, FZ, DN, FZ + DN. */
   u64 base = get_fpcr();
