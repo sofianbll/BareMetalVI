@@ -862,7 +862,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::buffer_bytes(src),
     ) {
         crate::native::glue::copy_memory(this, to as u64, from as u64, a.min(b));
-    } else if !crate::native::glue::copy_texture_resource(this, dst, src) {
+    } else if !trace_texture_copy(
+        this,
+        "copy-resource",
+        CopyLocation::sub(src, 0),
+        CopyLocation::sub(dst, 0),
+        [0; 3],
+        None,
+        || crate::native::glue::copy_texture_resource(this, dst, src),
+    ) {
         crate::native::glue::dropped_op("CopyResource", dst, src);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -883,6 +891,75 @@ pub(crate) struct CopyLocation {
     pub(crate) footprint: crate::resource::PlacedFootprint,
 }
 
+/// Tie the title's copy parameters to the commands recorded by that call.
+#[cfg(target_os = "macos")]
+fn trace_texture_copy(
+    this: This,
+    api: &str,
+    src: CopyLocation,
+    dst: CopyLocation,
+    origin: [u32; 3],
+    source_box: Option<[u32; 6]>,
+    copy: impl FnOnce() -> bool,
+) -> bool {
+    if this.is_null() || !crate::native::pass_on() {
+        return copy();
+    }
+    // One recording thread per command list. Do not hold its mutex across the call.
+    let start = native(this).lock().unwrap_or_else(|e| e.into_inner()).list.cmds_len();
+    let ok = copy();
+    if ok {
+        let mut list = native(this).lock().unwrap_or_else(|e| e.into_inner());
+        if list.list.cmds_len() <= start {
+            return ok;
+        }
+        let shape = |loc: CopyLocation| {
+            if loc.kind == 1 {
+                let f = loc.footprint;
+                (format!("{},{}", f.width, f.height), None)
+            } else if let Some(info) = crate::resource::texture_info(loc.resource) {
+                (format!("{},{}", info.width, info.height), info.desc().map(|d| d.format.block().0))
+            } else {
+                ("unknown".to_owned(), None)
+            }
+        };
+        let ((src_size, src_block), (dst_size, dst_block)) = (shape(src), shape(dst));
+        let requested_src_box = match source_box {
+            Some(values) => values.map(|n| n.to_string()).join(","),
+            None if api == "resolve" => "intersection".to_owned(),
+            None => "full".to_owned(),
+        };
+        let [x, y, z] = origin;
+        let subresource = |loc: CopyLocation| {
+            if api == "copy-resource" {
+                "all".to_owned()
+            } else if loc.kind == 1 {
+                "footprint".to_owned()
+            } else {
+                loc.footprint.offset.to_string()
+            }
+        };
+        let description = format!(
+            "api={api} src={:p} dst={:p} src_size={src_size} dst_size={dst_size} \
+             requested_src_box={requested_src_box} requested_dst_origin={x},{y},{z} \
+             requested_src_sub={} requested_dst_sub={}",
+            src.resource, dst.resource, subresource(src), subresource(dst)
+        );
+        let footprint_origin = if src.kind == 1 {
+            source_box.map_or([0; 3], |b| [b[0], b[1], b[2]])
+        } else {
+            origin
+        };
+        list.list.pass_copy_geometry(
+            start,
+            &description,
+            src_block.is_some() && src_block == dst_block,
+            footprint_origin.map(|n| n as usize),
+        );
+    }
+    ok
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission; texture to buffer through readback memory
 /// ([`read_back`]).
@@ -899,7 +976,9 @@ extern "system" fn copy_texture_region(
     // SAFETY: the title passes both locations and an optional box (null is tolerated).
     if let (Some(&d), Some(&s)) = unsafe { (dst.as_ref(), src.as_ref()) } {
         let b = unsafe { source_box.as_ref().copied() };
-        if !crate::native::glue::copy_texture_region(this, d, [x, y, z], s, b) {
+        if !trace_texture_copy(this, "copy-region", s, d, [x, y, z], b, || {
+            crate::native::glue::copy_texture_region(this, d, [x, y, z], s, b)
+        }) {
             crate::native::glue::dropped_op("CopyTextureRegion", d.resource, s.resource);
         }
     }
@@ -1208,7 +1287,15 @@ extern "system" fn resolve(
         }
     }
     #[cfg(target_os = "macos")]
-    if !crate::native::glue::resolve(this, dst, dst_sub, src, src_sub) {
+    if !trace_texture_copy(
+        this,
+        "resolve",
+        CopyLocation::sub(src, src_sub),
+        CopyLocation::sub(dst, dst_sub),
+        [0; 3],
+        None,
+        || crate::native::glue::resolve(this, dst, dst_sub, src, src_sub),
+    ) {
         crate::native::glue::dropped_op("ResolveSubresource", dst, src);
     }
     #[cfg(not(windows))]

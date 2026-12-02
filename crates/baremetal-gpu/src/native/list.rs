@@ -2072,6 +2072,9 @@ pub struct NativeList<B: GraphicsBackend> {
     state: State<B>,
 }
 
+#[cfg(target_os = "macos")]
+mod pass_geometry;
+
 fn set<B: GraphicsBackend>(root: &mut Vec<Option<Root<B>>>, slot: usize, value: Root<B>) {
     if root.len() <= slot {
         root.resize_with(slot + 1, || None);
@@ -2227,7 +2230,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn cmds_len(&self) -> usize {
+    pub(crate) fn cmds_len(&self) -> usize {
         self.cmds.len()
     }
 
@@ -2808,6 +2811,14 @@ impl<B: GraphicsBackend> NativeList<B> {
             count,
             records: (0, 1),
         });
+        #[cfg(target_os = "macos")]
+        if super::pass_on() {
+            let targets = &self.state.targets;
+            self.notes.push((
+                self.cmds.len(), // Same command boundary as the existing draw note.
+                pass_geometry::draw(self.state.draw, targets.color.len(), targets.depth.is_some()),
+            ));
+        }
         Ok(())
     }
 

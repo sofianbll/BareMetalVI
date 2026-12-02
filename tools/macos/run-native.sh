@@ -143,6 +143,12 @@ if [[ -z "${headless[0]:-}" && -f "$settings_dir/WindowMode" &&
       $(cat "$settings_dir/WindowMode") == fullscreen ]]; then
   export BAREMETAL_SETTINGS_WINDOW_MODE=fullscreen
 fi
+if [[ -n "${RUN_NATIVE_OBSERVATION:-}" && -n "${RUN_NATIVE_CONTEXT:-}" ]]; then
+  observation_window_mode="$BAREMETAL_SETTINGS_WINDOW_MODE"
+  [[ -z "${headless[0]:-}" ]] || observation_window_mode=sans-fenetre
+  python3 -B "$RUN_NATIVE_OBSERVATION" debut "$log" "$console" "$bin" "$observation_window_mode" "$RUN_NATIVE_CONTEXT" ||
+    echo "Could not write run context." >&2
+fi
 echo "Running $exe (console=$console)"
 echo "Log: $log"
 
