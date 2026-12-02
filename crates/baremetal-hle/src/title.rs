@@ -140,6 +140,9 @@ pub mod arm64 {
         baremetal_loader::native::guest::install_resume(resume_context);
         baremetal_loader::native::guest::install_callback_frame(callback_frame);
         baremetal_rt::install_fault_hook(on_fault);
+        if !baremetal_rt::install_break_hook(on_break) && baremetal_loader::native::seh::step_over_asked() {
+            tracing::warn!("BAREMETAL_STEP_OVER=pool is set, but this conversion of the game has no int3 hook: lift the game again (tools/macos/lift-all.sh) to turn it on");
+        }
     }
 
     // ---- exceptions: the Windows CONTEXT over the lifted `Cpu`, faults, and the two raw imports ----
@@ -353,6 +356,13 @@ pub mod arm64 {
         }
         // SAFETY: a context on this thread's guest stack, valid until the thread resumes.
         unsafe { baremetal_loader::native::seh::raise_record(&raw mut ctx, &raw mut rec) }
+    }
+
+    /// An `int3` of the title (`RT_INT3`): nonzero to run on past it, as `BAREMETAL_STEP_OVER=pool` does on the Rosetta
+    /// host (#28). Not an exception: the title's handlers do not see it.
+    unsafe extern "C" fn on_break(address: u64) -> i32 {
+        // SAFETY: the host address of the `int3` in the image the title runs from, which stays mapped.
+        i32::from(unsafe { baremetal_loader::native::seh::step_over_lifted(address as usize) })
     }
 
     /// Whether `address` is code of the title (the recompiled image, or an image the loader mapped).

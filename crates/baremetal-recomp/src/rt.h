@@ -37,6 +37,18 @@ typedef void (*RtFn)(Cpu *);
 void rt_dispatch(Cpu *c, u64 target);
 void rt_unresolved(Cpu *c, u64 target);
 void rt_trap(const char *why);
+/* A guest `int3` (#28). The host's hook gets its host address and answers nonzero to let the title run on: rt_brk
+ * returns, and the code after the int3 (which the lifter emits as it does after any instruction) runs, with the
+ * registers it holds in C locals, which the hook has no way to touch. With no hook or a zero answer it is rt_trap,
+ * whose message names the site (its RVA in the image of the lifted function). */
+typedef int (*RtBreakHook)(u64 host_address);
+void rt_break_install(RtBreakHook hook);
+int rt_brk(u64 host_address);
+extern __thread u64 rt_trap_rva;
+#define RT_INT3(ip) do { if (!rt_brk((u64)H(ip))) { rt_trap_rva = (ip) - IMAGE_BASE; rt_trap("int3/ud2"); } } while (0)
+/* An int3 with no code lifted after it (the function ends there, or what follows was left out): there is nothing to
+ * run on into, so the host is not asked, and the message says why. */
+#define RT_INT3_LAST(ip) do { rt_trap_rva = (ip) - IMAGE_BASE; rt_trap("int3/ud2: nothing after it to run on into"); } while (0)
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */

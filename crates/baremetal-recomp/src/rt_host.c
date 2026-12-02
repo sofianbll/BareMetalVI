@@ -15,7 +15,9 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
 extern __thread u64 rt_resume_va;
+__thread u64 rt_trap_rva;
 void rt_trap(const char *why) {
+  if (rt_trap_rva) fprintf(stderr, "rt_trap: guest site image+%#llx\n", (unsigned long long)rt_trap_rva);
   if (rt_resume_va) fprintf(stderr, "rt_trap: last resume address %#llx\n", (unsigned long long)rt_resume_va);
   /* Which lifted function trapped: its symbol (f_<rva> or fb_<rva>) and the image it is in. */
   Dl_info di;
@@ -26,6 +28,10 @@ void rt_trap(const char *why) {
   if (getenv("BAREMETAL_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
   abort();
 }
+
+static RtBreakHook break_hook;
+void rt_break_install(RtBreakHook hook) { break_hook = hook; }
+int rt_brk(u64 host_address) { return break_hook && break_hook(host_address); }
 
 /* ---- dispatch: one table per lifted image ----
  * A process can hold several images (the exe and the DLLs it ships), each a lifted unit of its own (a dylib that

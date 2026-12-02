@@ -33,7 +33,6 @@
 pub mod context;
 pub mod unwind;
 
-#[cfg(any(target_arch = "x86_64", test))]
 mod step_over;
 
 mod dispatch;
@@ -49,6 +48,7 @@ pub use dispatch::{
 pub use dispatch::{
     raise_record_continuable,
 };
+pub use step_over::{step_over_asked, step_over_lifted};
 #[cfg(target_arch = "x86_64")]
 pub use signal::install;
 

@@ -123,6 +123,8 @@ struct Rt {
     init: Init,
     cur_import: CurImport,
     fault_install: FaultInstall,
+    /// Absent from a runtime lifted before the hook existed (#28): the title then runs as it did.
+    break_install: Option<BreakInstall>,
     resume: Resume,
     image_add: ImageAdd,
     image_of_pc: ImageOfPc,
@@ -132,6 +134,7 @@ struct Rt {
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
 type FaultInstall = unsafe extern "C" fn(unsafe extern "C" fn(*const Fault));
+type BreakInstall = unsafe extern "C" fn(unsafe extern "C" fn(u64) -> i32);
 type Resume = unsafe extern "C" fn(*const u64, *const [u8; 16], u64, u64) -> !;
 type CallbackContext = unsafe extern "C" fn(u64, *mut Cpu, *mut u64, *mut u64) -> i32;
 type Init = unsafe extern "C" fn(*mut u8, u64);
@@ -299,6 +302,9 @@ pub fn open(dylib: &Path) -> Result<()> {
             fault_install: std::mem::transmute::<*mut c_void, FaultInstall>(sym(
                 "rt_fault_install",
             )?),
+            break_install: sym("rt_break_install")
+                .ok()
+                .map(|p| std::mem::transmute::<*mut c_void, BreakInstall>(p)),
             resume: std::mem::transmute::<*mut c_void, Resume>(sym("rt_resume")?),
             image_add: std::mem::transmute::<*mut c_void, ImageAdd>(sym("rt_image_add")?),
             image_of_pc: std::mem::transmute::<*mut c_void, ImageOfPc>(sym("rt_image_of_pc")?),
@@ -423,6 +429,20 @@ pub fn install_fault_hook(hook: unsafe extern "C" fn(*const Fault)) {
     let rt = RT.get().expect("no host loaded");
     // SAFETY: forwarded.
     unsafe { (rt.fault_install)(hook) };
+}
+
+/// Has the runtime ask `hook` about each `int3` of lifted code (`RT_INT3`): it gets the host address of the
+/// instruction and answers nonzero to let the title run on, zero to end the process as before (#28). It runs on the
+/// title's thread between two lifted instructions and must not touch the guest's registers. Needs a loaded host.
+/// False when the runtime is from a conversion made before the hook existed: it has no such `int3` calls either.
+pub fn install_break_hook(hook: unsafe extern "C" fn(u64) -> i32) -> bool {
+    let rt = RT.get().expect("no host loaded");
+    let Some(install) = rt.break_install else {
+        return false;
+    };
+    // SAFETY: forwarded.
+    unsafe { install(hook) };
+    true
 }
 
 /// Continues lifted code at `rip`: the innermost handler frame above `gpr[4]` (rsp) gets the registers (`gpr` in
