@@ -135,17 +135,21 @@ fn rewrite_unit(u: &mut Unit, base: u64, matched: &[(u32, Match)], mode: HostLib
 }
 
 pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn], matches: &HashMap<u32, Match>, mode: HostLibMode) -> Unit {
+    lift_part_with_fusion(ctx, funcs, matches, mode, &std::collections::HashSet::new())
+}
+
+pub(crate) fn lift_part_with_fusion(ctx: &Ctx, funcs: &[FuncIn], matches: &HashMap<u32, Match>, mode: HostLibMode, fuse: &std::collections::HashSet<u64>) -> Unit {
     let matched: Vec<_> = if mode == HostLibMode::Off { vec![] } else {
         funcs.iter().filter_map(|f| { let r = (f.begin_va - ctx.image_base) as u32; matches.get(&r).copied().map(|m| (r, m)) }).collect()
     };
-    if matched.is_empty() { return lift::lift_part(ctx, funcs); }
+    if matched.is_empty() { return lift::lift_part_with_fusion(ctx, funcs, fuse); }
     let mut u = if mode == HostLibMode::On {
         let keep: Vec<_> = funcs.iter().filter(|f| !matches.contains_key(&((f.begin_va - ctx.image_base) as u32)))
             .map(|f| FuncIn { begin_va: f.begin_va, end_va: f.end_va, ins: f.ins, tables: f.tables.clone(), extra: f.extra.clone(), landing_pads: f.landing_pads.clone(), entries: f.entries.clone() })
             .collect();
-        lift::lift_part(ctx, &keep)
+        lift::lift_part_with_fusion(ctx, &keep, fuse)
     } else {
-        lift::lift_part(ctx, funcs)
+        lift::lift_part_with_fusion(ctx, funcs, fuse)
     };
     u.c = u.c.replacen("#include \"rt.h\"\n", "#include \"rt.h\"\n#include \"rt_host_lib.h\"\n", 1);
     rewrite_unit(&mut u, ctx.image_base, &matched, mode, mode == HostLibMode::Check);

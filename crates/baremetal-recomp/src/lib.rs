@@ -486,6 +486,35 @@ pub fn lift_image_split(
     lift_image_split_with_host_lib(img, dir, per_unit, extra, host_lib::HostLibMode::Off)
 }
 
+fn fusion_leaves(img: &Image, funcs: &[(Func, Vec<Func>)]) -> HashSet<u64> {
+    let Some(pdata) = img.pdata_ranges() else {
+        return HashSet::new();
+    };
+    // Include raw .pdata (even parts discovery discarded) and every discovered extent. Only a
+    // standalone body whose range appears once and overlaps no other extent can be a candidate.
+    let mut extents: Vec<_> = pdata.into_iter().map(|(b, e)| (b, e, false)).collect();
+    for (f, parts) in funcs {
+        extents.push((f.begin, f.end, parts.is_empty() && f.unwind == 0 && !f.chained));
+        extents.extend(parts.iter().map(|p| (p.begin, p.end, false)));
+    }
+    extents.sort_unstable();
+    let mut prior_end = 0;
+    let mut leaves = HashSet::new();
+    for (n, &(begin, end, standalone)) in extents.iter().enumerate() {
+        if standalone
+            && prior_end <= begin
+            && extents.get(n + 1).is_none_or(|next| end <= next.0)
+            && img.backed_section(begin, end).is_some_and(|s| {
+                s.characteristics & (image::SCN_EXEC | image::SCN_WRITE) == image::SCN_EXEC
+            })
+        {
+            leaves.insert(img.info.image_base + begin as u64);
+        }
+        prior_end = prior_end.max(end);
+    }
+    leaves
+}
+
 /// As [`lift_image_split`], with optional L2 native host replacements (`host_lib`).
 pub fn lift_image_split_with_host_lib(
     img: &Image,
@@ -496,6 +525,11 @@ pub fn lift_image_split_with_host_lib(
 ) -> Result<(usize, usize, Vec<Stub>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let funcs = groups(img, extra)?;
+    let fuse = if baremetal_core::switch_on!(baremetal_core::switches::LIFT_FUSE_CMP_JL) {
+        fusion_leaves(img, &funcs)
+    } else {
+        HashSet::new()
+    };
     // Functions only the extra seeds found go into units of their own (`tu_x*.c`), so adding seeds to a built title
     // does not move the others between units.
     let plain: HashSet<u32> = if extra.is_empty() {
@@ -576,10 +610,15 @@ pub fn lift_image_split_with_host_lib(
                         let Some((name, part)) = chunks.get(n) else {
                             return Ok(());
                         };
+                        let mut fuse_here = HashSet::new();
                         let decoded: Vec<_> = part
                             .iter()
                             .map(|(f, parts)| {
-                                let (ins, _) = decode_group(img, f, parts);
+                                let (ins, bad) = decode_group(img, f, parts);
+                                let va = base + f.begin as u64;
+                                if !bad && fuse.contains(&va) {
+                                    fuse_here.insert(va);
+                                }
                                 let tables = tables_for(img, f, &ins);
                                 (f, parts, ins, tables)
                             })
@@ -596,7 +635,7 @@ pub fn lift_image_split_with_host_lib(
                                 entries: entries.get(&f.begin).cloned().unwrap_or_default(),
                             })
                             .collect();
-                        let u = host_lib::lift_part(&ctx, &fins, &hl_matches, host_lib_mode);
+                        let u = host_lib::lift_part_with_fusion(&ctx, &fins, &hl_matches, host_lib_mode, &fuse_here);
                         lifted.fetch_add(u.lifted.len(), Relaxed);
                         stubbed.lock().unwrap().extend(u.failed.iter().map(|(va, e)| ((va - base) as u32, e.clone())));
                         write_if_changed(&dir.join(format!("{name}.c")), u.c)?;

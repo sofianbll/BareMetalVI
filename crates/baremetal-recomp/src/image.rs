@@ -121,6 +121,45 @@ impl<'a> Image<'a> {
         (rva != 0 && size != 0).then_some((rva, size))
     }
 
+    /// One unambiguous mapped section backing the whole range, not just its start or its raw padding.
+    pub(crate) fn backed_section(&self, begin: u32, end: u32) -> Option<&SectionInfo> {
+        if begin >= end {
+            return None;
+        }
+        let mut sections = self.info.sections.iter().filter(|s| {
+            begin < s.rva.saturating_add(s.virtual_size.max(s.file_size)) && s.rva < end
+        });
+        let s = sections.next()?;
+        let virtual_size = if s.virtual_size == 0 { s.file_size } else { s.virtual_size };
+        (sections.next().is_none()
+            && s.rva <= begin
+            && end - s.rva <= virtual_size.min(s.file_size)
+            && self.bytes(begin, (end - begin) as usize)?.len() == (end - begin) as usize)
+            .then_some(s)
+    }
+
+    /// Unlike `functions`, do not infer an empty or complete table from missing or clamped bytes.
+    pub(crate) fn pdata_ranges(&self) -> Option<Vec<(u32, u32)>> {
+        let opt = layout::optional_header_offset(self.data)?;
+        let count = layout::read_u32(self.data, opt + layout::OPT_NUMBER_OF_RVA_AND_SIZES)?;
+        if count as usize <= dir::EXCEPTION {
+            return Some(vec![]);
+        }
+        let at = layout::data_directory_offset(self.data, dir::EXCEPTION)?;
+        let (rva, size) = (layout::read_u32(self.data, at)?, layout::read_u32(self.data, at + 4)?);
+        if (rva, size) == (0, 0) {
+            return Some(vec![]);
+        }
+        if rva == 0 || !size.is_multiple_of(12) {
+            return None;
+        }
+        self.backed_section(rva, rva.checked_add(size)?)?;
+        self.bytes(rva, size as usize)?.as_chunks::<12>().0.iter().filter(|e| **e != [0; 12]).map(|e| {
+            let (begin, end, unwind) = (layout::read_u32(e, 0)?, layout::read_u32(e, 4)?, layout::read_u32(e, 8)?);
+            (begin != 0 && begin < end && end <= self.info.size_of_image && unwind != 0).then_some((begin, end))
+        }).collect()
+    }
+
     /// The `.pdata` table. On x64 every non-leaf function is listed, which
     /// makes it the best function-start oracle available.
     pub fn functions(&self) -> Result<Vec<Func>> {
