@@ -29,6 +29,10 @@ void rt_trap(const char *why) {
   abort();
 }
 
+static RtBreakHook break_hook;
+void rt_break_install(RtBreakHook hook) { break_hook = hook; }
+int rt_brk(u64 host_address) { return break_hook && break_hook(host_address); }
+
 /* ---- dispatch: one table per lifted image ----
  * A process can hold several images (the exe and the DLLs it ships), each a lifted unit of its own (a dylib that
  * defines IMG, rt_table and rt_unit; see rt_unit.c) registered by rt_image_add. An address belongs to the image whose

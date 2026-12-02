@@ -16,8 +16,25 @@ clang -arch arm64 -O2 -w -I "$work" "$root/crates/baremetal-recomp/tests/fixture
   fail "build"
 run() { status=0; { "$work/probe" "$@" 2> "$work/err"; } 2> /dev/null || status=$?; }
 
-# Nothing asked to go on: the title's int3 ends the process (SIGABRT) and says where.
+# No hook: the title's int3 ends the process (SIGABRT) and says where.
 run trap
 [ "$status" -eq 134 ] || fail "trap: exit $status, expected 134 (SIGABRT)"
 grep -q 'rt_trap: guest site image+0x1001' "$work/err" || fail "trap: the abort does not name the site"
+
+# The host's hook says stop: the same.
+run deny
+[ "$status" -eq 134 ] || fail "deny: exit $status, expected 134 (SIGABRT)"
+grep -q 'rt_trap: guest site image+0x1001' "$work/err" || fail "deny: the abort does not name the site"
+
+# The int3 ends the lifted code (nothing after it to run on into): the hook is not asked even if it would say yes.
+run last
+[ "$status" -eq 134 ] || fail "last: exit $status, expected 134 (SIGABRT)"
+grep -q 'rt_trap: guest site image+0x2001' "$work/err" || fail "last: the abort does not name the site"
+grep -q 'nothing after it to run on into' "$work/err" || fail "last: the abort does not say why"
+
+# The host's hook says go on: the lifted code runs the instruction after the int3, with its registers.
+run allow
+[ "$status" -eq 0 ] || fail "allow: exit $status"
+run threads
+[ "$status" -eq 0 ] || fail "threads: exit $status"
 echo "rt-break ok"

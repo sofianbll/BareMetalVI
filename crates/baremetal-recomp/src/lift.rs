@@ -814,8 +814,13 @@ impl L<'_> {
             // (clang would otherwise keep a plain read of a loop that writes nothing in a register, and spin forever).
             M::Pause => self.emit("__asm__ volatile(\"yield\" ::: \"memory\");"),
             M::Mfence | M::Sfence | M::Lfence => self.emit("__atomic_thread_fence(__ATOMIC_SEQ_CST);"),
-            // Not the end of the function: `rt_trap` may return (RT_INT3, #28), and what follows is emitted.
-            M::Int3 => self.emit(&format!("RT_INT3({:#x}ull);", i.ip())),
+            // `rt_trap` may return (RT_INT3, #28) and the code after it runs: only when that code is emitted here, or
+            // a function starts there. Else (a function with no `.pdata` cut at the `int3`, or pruned) the host is not asked.
+            M::Int3 => {
+                let next = i.next_ip();
+                let runs_on = (self.ctx.is_func)(next) || self.f.ins.windows(2).any(|w| w[0].ip() == i.ip() && w[1].ip() == next);
+                self.emit(&format!("RT_INT3{}({:#x}ull);", if runs_on { "" } else { "_LAST" }, i.ip()));
+            }
             M::Ud2 => self.emit("rt_trap(\"int3/ud2\");"),
             M::Mov => {
                 let bits = Self::bits0(i)?;
@@ -1439,12 +1444,16 @@ mod tests {
     }
 
     #[test]
-    fn an_int3_asks_the_runtime_and_the_code_after_it_is_lifted_to_run_on() {
+    fn an_int3_asks_the_runtime_only_where_the_code_after_it_is_lifted_to_run_on() {
         const BASE: u64 = 0x1_4000_0000;
         let at = BASE + 0x1000;
-        let lift = |a: &mut CodeAssembler| {
+        // `prune` leaves out the instruction after the `int3`, as `reachable` does when the first attempt failed.
+        let lift = |a: &mut CodeAssembler, prune: bool| {
             let bytes = a.assemble(at).unwrap();
-            let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+            let mut ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+            if let Some(k) = ins.iter().position(|i| i.mnemonic() == Mnemonic::Int3).filter(|_| prune) {
+                ins.remove(k + 1);
+            }
             let is_func = move |va: u64| va == at;
             let ctx = Ctx { image_base: BASE, is_func: &is_func };
             let f = FuncIn { begin_va: at, end_va: at + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
@@ -1453,29 +1462,42 @@ mod tests {
             (c, ins)
         };
         // The shape of the title's pool trap: a branch over `int3`, then `xor eax, eax`.
-        let mut a = CodeAssembler::new(64).unwrap();
-        let mut skip = a.create_label();
-        a.test(ecx, ecx).unwrap();
-        a.jz(skip).unwrap();
-        a.mov(eax, 1).unwrap();
-        a.ret().unwrap();
-        a.set_label(&mut skip).unwrap();
-        a.int3().unwrap();
-        a.xor(eax, eax).unwrap();
-        a.ret().unwrap();
-        let (c, ins) = lift(&mut a);
+        let pool_trap = || {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut skip = a.create_label();
+            a.test(ecx, ecx).unwrap();
+            a.jz(skip).unwrap();
+            a.mov(eax, 1).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.int3().unwrap();
+            a.xor(eax, eax).unwrap();
+            a.ret().unwrap();
+            a
+        };
+        let (c, ins) = lift(&mut pool_trap(), false);
         let site = ins.iter().find(|i| i.mnemonic() == Mnemonic::Int3).unwrap().ip();
         let call = format!("RT_INT3({site:#x}ull);");
         assert!(c.contains(&call), "{c}");
-        assert!(!c.contains("rt_trap(\"int3/ud2\")"), "{c}");
+        assert!(!c.contains("rt_trap(\"int3/ud2\")") && !c.contains("RT_INT3_LAST"), "{c}");
         // The runtime may return, so the `xor` follows with nothing in between that leaves the function.
         let after = &c[c.find(&call).unwrap() + call.len()..];
         let xor = after.find("a ^ b").expect("the xor after the int3 is lifted");
         assert!(!after[..xor].contains("return"), "{c}");
+        // With nothing lifted after it (pruned), the runtime is not asked: there is nothing to run on into.
+        let (c, ins) = lift(&mut pool_trap(), true);
+        let site = ins.iter().find(|i| i.mnemonic() == Mnemonic::Int3).unwrap().ip();
+        assert!(c.contains(&format!("RT_INT3_LAST({site:#x}ull);")) && !c.contains("RT_INT3("), "{c}");
+        // The same when the `int3` ends the function.
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.ret().unwrap();
+        a.int3().unwrap();
+        let (c, _) = lift(&mut a, false);
+        assert!(c.contains("RT_INT3_LAST(") && !c.contains("RT_INT3("), "{c}");
         // `ud2` stays a trap.
         let mut a = CodeAssembler::new(64).unwrap();
         a.ud2().unwrap();
-        let (c, _) = lift(&mut a);
+        let (c, _) = lift(&mut a, false);
         assert!(c.contains("rt_trap(\"int3/ud2\")") && !c.contains("RT_INT3"), "{c}");
     }
 

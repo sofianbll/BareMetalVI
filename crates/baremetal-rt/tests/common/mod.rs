@@ -46,11 +46,18 @@ pub fn build(name: &str, source: &str, libs: &[&str], flags: &[&str]) -> (Vec<u8
 
 /// The runtime alone, built for several lifted images (`-DRT_MULTI`): the dylib to `baremetal_rt::open`.
 pub fn runtime_dylib() -> PathBuf {
+    runtime_dylib_with(&[])
+}
+
+/// [`runtime_dylib`] with extra compiler flags.
+pub fn runtime_dylib_with(flags: &[&str]) -> PathBuf {
     let dir = scratch("rt_multi");
     std::fs::write(dir.join("rt.h"), baremetal_recomp::lift::RT_HEADER).unwrap();
     std::fs::write(dir.join("rt_host.c"), baremetal_recomp::RT_HOST_C).unwrap();
     run(Command::new("clang")
-        .args(["-arch", "arm64", "-O2", "-Wno-unused", "-DRT_MULTI", "-dynamiclib", "-I"])
+        .args(["-arch", "arm64", "-O2", "-Wno-unused", "-DRT_MULTI", "-dynamiclib"])
+        .args(flags)
+        .arg("-I")
         .arg(&dir)
         .arg(dir.join("rt_host.c"))
         .arg("-o")
