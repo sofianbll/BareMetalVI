@@ -299,56 +299,40 @@ static inline double rt_quiet_d(double a) { u64 b; memcpy(&b, &a, 8); b |= 0x000
 
 /* Done on the bit patterns: LLVM treats every NaN as equivalent and would delete a float-typed fix-up.
  * -DRT_FPCR_AH (BAREMETAL_LIFT_FPCR_AH=1, #745): the runtime sets FPCR.AH (FEAT_AFP) while lifted code runs, so the
- * hardware gives the negative default NaN; only the first-operand NaN check below stays (one compare, cold branch).
+ * hardware gives the negative default NaN.
  * -DRT_FPCR_AH_CHECK (=check) keeps them and reports a result they would change: lifted code that ran without AH. */
 #ifdef RT_FPCR_AH
 #define RT_FPCR_AH_BIT 2ull
 static inline u64 rt_fpcr(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
 static inline void rt_set_fpcr(u64 v) { __asm__ volatile("msr fpcr, %0" :: "r"(v) : "memory"); }
 #endif
-/* With AH the hardware propagates the first NaN operand of the instruction, but the compiler may commute an add or a
- * multiply. x86 returns the first source operand, quieted, when it is a NaN: rt_nan_first restores that order. */
-#ifdef RT_FPCR_AH
-static inline double rt_nan_first_d(double r, double a) {
-  u64 br, ba; memcpy(&br, &r, 8); memcpy(&ba, &a, 8);
-  if (__builtin_expect((ba << 1) > 0xFFE0000000000000ull, 0)) br = ba | 0x0008000000000000ull;
-  memcpy(&r, &br, 8); return r;
-}
-static inline float rt_nan_first_f(float r, float a) {
-  u32 br, ba; memcpy(&br, &r, 4); memcpy(&ba, &a, 4);
-  if (__builtin_expect((ba << 1) > 0xFF000000u, 0)) br = ba | 0x00400000u;
-  memcpy(&r, &br, 4); return r;
-}
-#endif
-#if defined(RT_FPCR_AH) && !defined(RT_FPCR_AH_CHECK)
-static inline double nanfix_d(double r, double a, double b) { (void)b; return rt_nan_first_d(r, a); }
-static inline float nanfix_f(float r, float a, float b) { (void)b; return rt_nan_first_f(r, a); }
-#else
 #ifdef RT_FPCR_AH_CHECK
 void rt_nanfix_mismatch(u64 got, u64 want);
 #define RT_NANFIX(br, want) do { if ((br) != (want)) rt_nanfix_mismatch((br), (want)); (br) = (want); } while (0)
+#elif defined(RT_FPCR_AH)
+#define RT_NANFIX(br, want) ((void)0)
 #else
 #define RT_NANFIX(br, want) ((br) = (want))
 #endif
+/* x86 quiets the first NaN source; ARM can prefer an sNaN or the compiler can commute the sources. */
 static inline double nanfix_d(double r, double a, double b) {
   u64 br, ba, bb; memcpy(&br, &r, 8); memcpy(&ba, &a, 8); memcpy(&bb, &b, 8);
-  if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull) RT_NANFIX(br, 0xFFF8000000000000ull);
-  memcpy(&r, &br, 8);
-#ifdef RT_FPCR_AH_CHECK
-  r = rt_nan_first_d(r, a);
-#endif
-  return r;
+  if (__builtin_expect((br << 1) > 0xFFE0000000000000ull, 0)) {
+    if ((ba << 1) > 0xFFE0000000000000ull) br = ba | 0x0008000000000000ull;
+    else if ((bb << 1) > 0xFFE0000000000000ull) br = bb | 0x0008000000000000ull;
+    else RT_NANFIX(br, 0xFFF8000000000000ull);
+  }
+  memcpy(&r, &br, 8); return r;
 }
 static inline float nanfix_f(float r, float a, float b) {
   u32 br, ba, bb; memcpy(&br, &r, 4); memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
-  if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u) RT_NANFIX(br, 0xFFC00000u);
-  memcpy(&r, &br, 4);
-#ifdef RT_FPCR_AH_CHECK
-  r = rt_nan_first_f(r, a);
-#endif
-  return r;
+  if (__builtin_expect((br << 1) > 0xFF000000u, 0)) {
+    if ((ba << 1) > 0xFF000000u) br = ba | 0x00400000u;
+    else if ((bb << 1) > 0xFF000000u) br = bb | 0x00400000u;
+    else RT_NANFIX(br, 0xFFC00000u);
+  }
+  memcpy(&r, &br, 4); return r;
 }
-#endif
 
 static inline s64 cvtt64(double v) { return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
 static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <= -2147483649.0) ? INT32_MIN : (s32)v; }

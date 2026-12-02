@@ -93,6 +93,20 @@ static void fma_nan_answers(void) {
   }
 }
 
+/* Intel FP reference, "NaN Behavior: Add/Sub/Mul/Div": first NaN even if the second signals. */
+__attribute__((noinline)) static void arithmetic_nan_answers(X128 a, X128 b, X128 ad, X128 bd) {
+  const X128 f = { .d = { 0xffc12345, 0x7fc54321, 0xffc12345, 0x7fc54321 } };
+  const X128 d = { .q = { 0xfff8000000012345ull, 0x7ff8000000054321ull } };
+  const X128 in[] = { a, b }, ind[] = { ad, bd };
+  check(2, "vaddps", h_vaddps(a, b), f, in, 2, 0);
+  check(3, "vsubps", h_vsubps(a, b), f, in, 2, 0);
+  check(4, "vmulps", h_vmulps(a, b), f, in, 2, 0);
+  check(5, "vdivps", h_vdivps(a, b), f, in, 2, 0);
+  check(6, "vhaddps", h_vhaddps(a, b), (X128){ .d = { 0xffc12345, 0xffc12345, 0x7fc54321, 0x7fc54321 } }, in, 2, 0);
+  check(19, "vaddpd", h_vaddpd(ad, bd), d, ind, 2, 0);
+  check(20, "vmulpd", h_vmulpd(ad, bd), d, ind, 2, 0);
+}
+
 __attribute__((noinline)) static void float_round(long iters) {
   for (long it = 0; it < iters; it++) {
     X128 a = vec_f(), b = vec_f(), c = (it & 3) == 3 ? cancel_f(a, b) : vec_f(), d = vec_f();
@@ -125,6 +139,10 @@ __attribute__((noinline)) static void float_round(long iters) {
 int main(int argc, char **argv) {
   long iters = argc > 1 ? atol(argv[1]) : 200000;
   fma_nan_answers();
+  arithmetic_nan_answers((X128){ .d = { 0xffc12345, 0x3f800000, 0xff812345, 0x3f800000 } },
+                         (X128){ .d = { 0x7f854321, 0x7fc54321, 0x7fc54321, 0x7f854321 } },
+                         (X128){ .q = { 0xfff8000000012345ull, 0x3ff0000000000000ull } },
+                         (X128){ .q = { 0x7ff0000000054321ull, 0x7ff0000000054321ull } });
   /* Every edge triple for the FMA forms. */
   for (unsigned i = 0; i < NEF; i++) for (unsigned j = 0; j < NEF; j++) for (unsigned k = 0; k < NEF; k++) {
     X128 a, b, c; for (int l = 0; l < 4; l++) { a.d[l] = edge_f[i]; b.d[l] = edge_f[j]; c.d[l] = edge_f[(k + l) % NEF]; }
