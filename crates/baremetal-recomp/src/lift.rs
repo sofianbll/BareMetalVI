@@ -2,7 +2,7 @@
 //! registers live in C locals (so clang can allocate them freely), EFLAGS are
 //! lazy (`Fl`), and memory is host memory addressed 1:1. See `docs/recompiler.md`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
@@ -57,10 +57,14 @@ pub struct Unit {
 /// One translation unit of a split build: bodies only, `#include "rt.h"`, declarations just for the
 /// functions it calls. The dispatch table is emitted once by `table_unit`.
 pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
+    lift_part_with_fusion(ctx, funcs, &HashSet::new())
+}
+
+pub(crate) fn lift_part_with_fusion(ctx: &Ctx, funcs: &[FuncIn], fuse: &HashSet<u64>) -> Unit {
     let mut u = Unit::default();
     let mut body = String::new();
     for f in funcs {
-        match lift_function(ctx, f) {
+        match lift_function_with_fusion(ctx, f, fuse.contains(&f.begin_va)) {
             Ok(s) => {
                 body.push_str(&s);
                 u.lifted.push(f.begin_va);
@@ -1159,7 +1163,11 @@ fn uses_vector(i: &Instruction) -> bool {
 }
 
 pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
-    let (o, errs) = lift_core(ctx, f, false);
+    lift_function_with_fusion(ctx, f, false)
+}
+
+fn lift_function_with_fusion(ctx: &Ctx, f: &FuncIn, fuse: bool) -> Result<String, String> {
+    let (o, errs) = lift_core(ctx, f, false, fuse);
     match errs.into_iter().next() {
         Some(e) => {
             // Data inside the function's range (a jump table or constants after the `ret`) decodes as junk the lifter
@@ -1178,7 +1186,7 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
                 landing_pads: f.landing_pads.clone(),
                 entries: f.entries.clone(),
             };
-            let (o, errs) = lift_core(ctx, &pruned, false);
+            let (o, errs) = lift_core(ctx, &pruned, false, false);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
                 None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
@@ -1270,10 +1278,56 @@ pub fn reachable(f: &FuncIn) -> std::collections::HashSet<u64> {
 
 /// Every unsupported-instruction error in `f` (not just the first), for ranking what to lift next.
 pub fn unsupported(ctx: &Ctx, f: &FuncIn) -> Vec<String> {
-    lift_core(ctx, f, true).1
+    lift_core(ctx, f, true, false).1
 }
 
-fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
+fn gpr_operands(i: &Instruction, count: u32) -> bool {
+    i.op_count() == count && (0..count).all(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_gpr())
+}
+
+fn reg32_pair(i: &Instruction, mnemonic: Mnemonic) -> bool {
+    i.mnemonic() == mnemonic && gpr_operands(i, 2) && i.op0_register().is_gpr32() && i.op1_register().is_gpr32()
+}
+
+fn simple_leaf(f: &FuncIn, ips: &HashSet<u64>) -> bool {
+    use iced_x86::{Code, FlowControl as FC};
+    use Mnemonic as M;
+    if !f.entries.is_empty() || !f.landing_pads.is_empty() || !f.extra.is_empty() || !f.tables.is_empty() {
+        return false;
+    }
+    let mut expect = f.begin_va;
+    for i in f.ins {
+        if i.ip() != expect || i.is_invalid() || i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
+            return false;
+        }
+        expect = i.next_ip();
+        let direct = i.op0_kind() == OpKind::NearBranch64 && ips.contains(&i.near_branch_target());
+        match i.mnemonic() {
+            M::Cmp | M::Test | M::Mov if gpr_operands(i, 2) => {}
+            M::Setb | M::Setae | M::Sete | M::Setne | M::Setbe | M::Seta | M::Sets | M::Setns
+            | M::Setp | M::Setnp | M::Setl | M::Setge | M::Setle | M::Setg | M::Seto | M::Setno
+                if gpr_operands(i, 1) => {}
+            _ if i.code() == Code::Retnq => continue,
+            M::Jmp if direct && i.flow_control() == FC::UnconditionalBranch => continue,
+            _ if direct && i.is_jcc_short_or_near() => {}
+            _ => return false,
+        }
+        if expect >= f.end_va {
+            return false; // No fall-through off the body, even from a conditional branch.
+        }
+    }
+    expect == f.end_va
+}
+
+fn has_test_successors(jl: &Instruction, ins: &[Instruction]) -> bool {
+    let test_at = |ip| {
+        ins.binary_search_by_key(&ip, Instruction::ip)
+            .is_ok_and(|n| reg32_pair(&ins[n], Mnemonic::Test))
+    };
+    test_at(jl.next_ip()) && test_at(jl.near_branch_target())
+}
+
+fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool, fuse: bool) -> (String, Vec<String>) {
     // Leaders: branch targets inside the function and jump-table targets.
     let mut labels = BTreeSet::new();
     for i in f.ins {
@@ -1346,9 +1400,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
+    let fuse = fuse && simple_leaf(f, &ipset);
+    let mut fused_cmp: Option<&Instruction> = None;
     // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
     let mut spans = Vec::with_capacity(f.ins.len());
-    for i in f.ins {
+    for (n, i) in f.ins.iter().enumerate() {
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
             l.o.push_str(&fall_on(&l, expect, "fell into a merged part"));
@@ -1364,7 +1420,23 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
         }
         let at = l.o.len();
-        let lifted = l.insn(i, &labels);
+        let lifted = if let Some(cmp) = fused_cmp.take() {
+            l.rd(cmp, 0, 32).and_then(|a| {
+                let b = l.rd(cmp, 1, 32)?;
+                let j = l.jump_to(i.near_branch_target(), &labels);
+                // Flipping the sign bit maps signed order to unsigned order, including overflow.
+                l.emit(&format!("if (((u32)({a}) ^ 0x80000000u) < ((u32)({b}) ^ 0x80000000u)) {j}"));
+                Ok(())
+            })
+        } else if fuse && reg32_pair(i, Mnemonic::Cmp) && f.ins.get(n + 1).is_some_and(|jl| {
+            jl.mnemonic() == Mnemonic::Jl && i.next_ip() == jl.ip()
+                && !labels.contains(&jl.ip()) && !(ctx.is_func)(jl.ip()) && has_test_successors(jl, f.ins)
+        }) {
+            fused_cmp = Some(i); // Keep the label and an empty TSO span for cmp.
+            Ok(())
+        } else {
+            l.insn(i, &labels)
+        };
         let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !l.spin.contains(&i.ip());
         spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
         if let Err(e) = lifted {
@@ -1436,6 +1508,66 @@ mod tests {
     use super::*;
     use iced_x86::code_asm::*;
     use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
+
+    #[test]
+    fn cmp_jl_keeps_original_emission_when_the_leaf_or_pair_is_not_proven() {
+        let at = 0x140001000;
+        let assemble = |before_cmp: &[u8], between: &[u8], fall: &[u8], before_taken: &[u8], backedge: bool| {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let (mut jl, mut taken) = (a.create_label(), a.create_label());
+            if !before_cmp.is_empty() { a.db(before_cmp).unwrap(); }
+            a.cmp(ecx, edx).unwrap();
+            if !between.is_empty() { a.db(between).unwrap(); }
+            a.set_label(&mut jl).unwrap();
+            a.jl(taken).unwrap();
+            a.test(ecx, ecx).unwrap();
+            if !fall.is_empty() { a.db(fall).unwrap(); }
+            if backedge { a.jne(jl).unwrap(); }
+            a.ret().unwrap();
+            a.set_label(&mut taken).unwrap();
+            if !before_taken.is_empty() { a.db(before_taken).unwrap(); }
+            a.test(edx, edx).unwrap();
+            a.ret().unwrap();
+            let bytes = a.assemble(at).unwrap();
+            Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).into_iter().collect::<Vec<_>>()
+        };
+        let ins = assemble(&[], &[], &[], &[], false);
+        let f = || FuncIn {
+            begin_va: at, end_va: ins.last().unwrap().next_ip(), ins: &ins, tables: BTreeMap::new(),
+            extra: vec![], landing_pads: vec![], entries: vec![],
+        };
+        let ctx = Ctx { image_base: at - 0x1000, is_func: &|t| t == at, saved_reads: None };
+        let compare = |ctx: &Ctx, f: &FuncIn, why: &str| {
+            assert_eq!(lift_function_with_fusion(ctx, f, true), lift_function(ctx, f), "{why}");
+        };
+        assert!(lift_function_with_fusion(&ctx, &f(), true).unwrap().contains("0x80000000u"));
+        compare(&ctx, &FuncIn { entries: vec![ins[2].ip()], ..f() }, "secondary entry");
+        compare(&ctx, &FuncIn { landing_pads: vec![ins[2].ip()], ..f() }, "resume");
+        compare(&ctx, &FuncIn { extra: vec![(at + 0x100, at + 0x104)], ..f() }, "chained part");
+        compare(&ctx, &FuncIn { tables: BTreeMap::from([(ins[1].ip(), vec![at])]), ..f() }, "table");
+        compare(&ctx, &FuncIn { ins: &ins[..ins.len() - 1], ..f() }, "incomplete extent");
+        compare(&ctx, &FuncIn { ins: &ins[..ins.len() - 1], end_va: ins.last().unwrap().ip(), ..f() }, "fall off");
+        let dispatcher = |t| t == at || t == ins[1].ip();
+        compare(&Ctx { is_func: &dispatcher, ..ctx }, &f(), "dispatcher entry at jl");
+
+        for (why, instructions) in [
+            ("label at jl", assemble(&[], &[], &[], &[], true)),
+            ("rep prefix", assemble(&[0xf3], &[], &[], &[], false)),
+            ("nonadjacent", assemble(&[], &[0x89, 0xc0], &[], &[], false)), // mov eax,eax
+            ("indirect transfer", assemble(&[], &[], &[0xff, 0xe0], &[], false)), // jmp rax
+            ("external direct transfer", assemble(&[], &[], &[0xeb, 0x40], &[], false)),
+            ("guest memory", assemble(&[], &[], &[0x8b, 0x01], &[], false)), // mov eax,[rcx]
+            ("address taken locally", assemble(&[], &[], &[0x48, 0x8d, 0x05, 0, 0, 0, 0], &[], false)), // lea rax,[rip]
+            ("call", assemble(&[], &[], &[0xe8, 0, 0, 0, 0], &[], false)),
+            ("trap", assemble(&[], &[], &[0xcc], &[], false)),
+            ("barrier", assemble(&[], &[], &[0x0f, 0xae, 0xf0], &[], false)), // mfence
+            ("taken test is not at target", assemble(&[], &[], &[], &[0x89, 0xc0], false)),
+            ("cmp r64", assemble(&[0x48], &[], &[], &[], false)),
+            ("missing decode", assemble(&[], &[], &[0x0f, 0x04], &[], false)),
+        ] {
+            compare(&ctx, &FuncIn { ins: &instructions, end_va: instructions.last().unwrap().next_ip(), ..f() }, why);
+        }
+    }
 
     #[test]
     fn an_inner_entry_is_the_body_entered_at_its_label() {

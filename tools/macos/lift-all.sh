@@ -95,6 +95,7 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_ABI_SPILL:-0} == 1 ]]; then printf 'abi-spill=1\n'; fi
     # BAREMETAL_LIFT_WRITE_SPILL (#745): the recompiler reads it too (spills store only what each function writes).
     if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
+    if [[ ${BAREMETAL_LIFT_FUSE_CMP_JL-0} == 1 ]]; then printf 'fuse-cmp-jl=1\n'; fi
     # BAREMETAL_LIFT_TSO=relaxed: the recompiler reads it as well (the CFLAGS are those of the default).
     if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
   } | shasum -a 256 | awk '{print $1}')
@@ -105,6 +106,10 @@ build_tools() {
   case ${BAREMETAL_LIFT_WRITE_SPILL:-0} in
     0 | 1 | check) ;;
     *) echo "BAREMETAL_LIFT_WRITE_SPILL must be 0, 1 or check" >&2; exit 2 ;;
+  esac
+  case ${BAREMETAL_LIFT_FUSE_CMP_JL-0} in
+    0 | 1) ;;
+    *) echo "BAREMETAL_LIFT_FUSE_CMP_JL must be 0 or 1" >&2; exit 2 ;;
   esac
   configure_l7_options
   configure_l2_options
@@ -234,7 +239,7 @@ def sha(path):
 print('compiler', compiler)
 print('script', sha(root / 'tools/macos/lift-all.sh'))
 tree = hashlib.sha256()
-for top in ('crates/baremetal-recomp', 'crates/baremetal-pe', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml'):
+for top in ('crates/baremetal-recomp', 'crates/baremetal-pe', 'crates/baremetal-core', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml'):
     base = root / top
     found = [base] if base.is_file() else sorted(base.rglob('*')) if base.is_dir() else []
     for path in found:
@@ -455,7 +460,8 @@ for i in "${!inputs[@]}"; do
   if [[ $pe == "$LIFT/input/"* ]]; then args+=(--known "$pe.known"); fi
   if [[ $L2_HOST_LIB != off ]]; then args+=(--host-lib "$L2_HOST_LIB"); fi
   log "lift $stem"
-  "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
+  BAREMETAL_LIFT_FUSE_CMP_JL=${BAREMETAL_LIFT_FUSE_CMP_JL-0} \
+    "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
   # Only the shared runtime defines rt_host.c.
   rm -f "$dir/rt_host.c"
 done
