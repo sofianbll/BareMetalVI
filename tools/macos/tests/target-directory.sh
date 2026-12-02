@@ -75,12 +75,18 @@ run_script() {
 launch() {
   local target="$1"
   shift
+  local executable="$target/release/baremetal"
   if [[ "$target" != "$default" ]]; then fixture "$default"; fi
   fixture "$target"
   run_script run-native.sh --console series-x "$@" "$input"
   [[ "$rc" == "${CHILD_STATUS:-0}" ]] || fail "child status: $rc"
-  /usr/bin/plutil -lint "$target/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
-  printf '%s\n' "$target/release/baremetal.app/Contents/MacOS/baremetal" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
+  if [[ ${1:-} == --headless ]]; then
+    [[ ! -e "$target/release/baremetal.app" ]] || fail "headless launch staged an application bundle"
+  else
+    /usr/bin/plutil -lint "$target/release/baremetal.app/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
+    executable="$target/release/baremetal.app/Contents/MacOS/baremetal"
+  fi
+  printf '%s\n' "$executable" run --execute --console series-x "$@" --unimplemented zero "$input" > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "wrong executable or arguments"
 }
 
