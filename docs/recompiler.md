@@ -83,18 +83,17 @@ Known gaps (the 4,387 `jmp reg` with no table, and the 11% of relocations that l
 
 ### Indirect calls and jumps
 
-All indirect transfers call `rt_dispatch(Cpu*, u64 target)`. The host owns the table: a sorted `(rva, fn)` array generated with the unit, searched by binary search. For hot sites a per-site inline cache (last target and function) comes first. A hash map is the alternative if profiling shows the search is hot.
+Indirect transfers that the lifter cannot resolve call `rt_dispatch(Cpu*, u64 target)`. The runtime loads the published image count, scans the image ranges, and looks up the target RVA in the matching image's open-addressed hash table. A hit calls the lifted function; a miss inside an image goes straight to `rt_unresolved`. Outside the images the runtime checks the import thunk range and published import count before falling back. There is no per-site inline cache.
 
-An address the table does not know goes to `rt_unresolved`. Ordered fallbacks:
-1. Address outside the image: an HLE import. The host recognises the IAT slot value and runs the HLE function with the calling convention below.
-2. Address inside `.text` but not a known start (a missed function, or a jump into the middle of one): run it through the interpreter fallback. There is no interpreter yet: the arm64 host (`apps/baremetal/src/native_arch.rs`) installs a fallback that logs the target and the return address on the guest stack, appends `<image stem> <rva> caller <where>` to `$BAREMETAL_LIFT_DIR/runtime-seeds.txt` and exits with code 86. `lift-all.sh` feeds each image's lines back to `lift-split` as extra seeds (they land in `tu_x*` units, so the other units do not move).
-3. Address in memory the title mapped at run time (JIT): the interpreter (a separate x86-64 helper process under Rosetta is ruled out since Rosetta support was removed in #196). The static analysis shows no JIT signs, so this should stay unused.
+`rt_unresolved` logs the target and calls the installed fallback or aborts. Two cases matter:
+1. Address inside `.text` but not a known start (a missed function, or a jump into the middle of one): run it through the interpreter fallback. There is no interpreter yet: the arm64 host (`apps/baremetal/src/native_arch.rs`) installs a fallback that logs the target and the return address on the guest stack, appends `<image stem> <rva> caller <where>` to `$BAREMETAL_LIFT_DIR/runtime-seeds.txt` and exits with code 86. `lift-all.sh` feeds each image's lines back to `lift-split` as extra seeds (they land in `tu_x*` units, so the other units do not move).
+2. Address in memory the title mapped at run time (JIT): the interpreter (a separate x86-64 helper process under Rosetta is ruled out since Rosetta support was removed in #196). The static analysis shows no JIT signs, so this should stay unused.
 
 The fallback is the safety net that makes partial coverage runnable: unlifted functions can run in the interpreter while the lifted ones run natively.
 
 ### Lazy EFLAGS
 
-Flags are not computed at each instruction. A flag-setting instruction records `Fl {kind, size, a, b, r, c}` in a local. A consumer (`jcc`, `setcc`, `cmovcc`, `adc`, `sbb`, `inc/dec` carry preservation) derives CF, ZF, SF, OF or PF from that record. With the kind known at compile time, clang folds each use to a single compare. Kinds: ADD, ADC, SUB, SBB, LOGIC, INC, DEC, and RAW. RAW holds explicit bits for shifts, rotates, mul, `ucomis*`, `bsf`. Rotates keep ZF/SF/PF of the previous state. Across a join where kinds differ, clang emits a switch on the kind, which is correct and still cheap.
+Flags are not computed at each instruction. A flag-setting instruction records `Fl {kind, size, a, b, r, c}` in a local. A consumer (`jcc`, `setcc`, `cmovcc`, `adc`, `sbb`, `inc/dec` carry preservation) derives CF, ZF, SF, OF or PF from that record. `fl_cf`, `fl_of` and `fl_set_flag` are always inlined so clang can fold known kinds and keep flag fields in locals. Kinds: ADD, ADC, SUB, SBB, LOGIC, INC, DEC, and RAW. RAW holds explicit bits for shifts, rotates, mul, `ucomis*`, `bsf`. Rotates keep ZF/SF/PF of the previous state. Across a join where kinds differ, clang may still need a switch on the kind.
 
 Not modelled: AF (used only by BCD instructions, and `pushf`/`lahf` are not lifted yet), and the undefined flags of shifts, rotates and mul. The tests compare only the defined flags. `pushf`, `popf` and `lahf` need a function that materialises the full record into a flags word.
 
