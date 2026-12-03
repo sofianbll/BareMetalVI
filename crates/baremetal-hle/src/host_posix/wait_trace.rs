@@ -24,6 +24,7 @@ fn enabled() -> bool {
         if !matches!(value, Err(std::env::VarError::NotPresent)) {
             tracing::info!("title wait trace: {}", u8::from(on));
         }
+        let _ = report_options();
         on
     })
 }
@@ -61,6 +62,29 @@ impl Kind {
 
 type Edge = (u64, u64, Kind);
 type Waits = HashMap<Edge, (u64, u64)>;
+
+fn report_options() -> (usize, u64) {
+    static OPTIONS: OnceLock<(usize, u64)> = OnceLock::new();
+    *OPTIONS.get_or_init(|| {
+        let read = |key: &str, default, min, max| {
+            let raw = std::env::var(key);
+            let value = raw
+                .as_deref()
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+                .clamp(min, max);
+            if !matches!(raw, Err(std::env::VarError::NotPresent)) {
+                tracing::info!("{key}={value}");
+            }
+            value
+        };
+        (
+            read("BAREMETAL_TRACE_WAITS_TOP", 24, 8, 512) as usize,
+            read("BAREMETAL_TRACE_WAITS_SKIP_IDLE_MS", 0, 0, u64::MAX),
+        )
+    })
+}
 
 #[derive(Default)]
 struct Trace {
@@ -140,17 +164,31 @@ fn record(edge: Edge, start: Instant, elapsed: Duration) {
     if window >= Duration::from_secs(1) {
         trace.last = Some(now);
         let waits = std::mem::take(&mut trace.waits);
-        let line = format_report(window, &waits, &trace.names);
+        let (top, skip_idle_ms) = report_options();
+        let line = format_report(window, &waits, &trace.names, top, skip_idle_ms);
         drop(trace);
         tracing::info!("{line}");
     }
 }
 
-fn format_report(window: Duration, waits: &Waits, names: &HashMap<u64, String>) -> String {
-    let mut entries: Vec<_> = waits.iter().collect();
+fn format_report(
+    window: Duration,
+    waits: &Waits,
+    names: &HashMap<u64, String>,
+    top: usize,
+    skip_idle_ms: u64,
+) -> String {
+    let cutoff_ns = u128::from(skip_idle_ms) * 1_000_000;
+    let mut entries: Vec<_> = waits
+        .iter()
+        .filter(|&(_, &(n, ns))| {
+            cutoff_ns == 0 || u128::from(ns) <= cutoff_ns.saturating_mul(u128::from(n))
+        })
+        .collect();
     entries.sort_unstable_by_key(|&(&edge, &(_, ns))| (std::cmp::Reverse(ns), edge));
     let mut line = format!("title waits in the last {:.1} s: ", window.as_secs_f64());
-    for (i, (&(waiter, waker, kind), &(n, ns))) in entries.into_iter().take(24).enumerate() {
+    let kept = entries.len().min(top);
+    for (i, (&(waiter, waker, kind), &(n, ns))) in entries.into_iter().take(kept).enumerate() {
         if i != 0 {
             line.push_str("; ");
         }
@@ -162,6 +200,7 @@ fn format_report(window: Duration, waits: &Waits, names: &HashMap<u64, String>) 
             ns as f64 / 1e6,
         );
     }
+    let _ = write!(line, " ; kept={kept} of {}", waits.len());
     line
 }
 
@@ -177,8 +216,16 @@ mod tests {
         ]);
         let names = HashMap::from([(8, "signal thread".into())]);
         assert_eq!(
-            format_report(Duration::from_secs(2), &waits, &names),
-            "title waits in the last 2.0 s: 3<-8(signal thread) event n=1 ms=25.5; 3<-0(unknown) timeout n=2 ms=4.0",
+            format_report(Duration::from_secs(2), &waits, &names, 24, 0),
+            "title waits in the last 2.0 s: 3<-8(signal thread) event n=1 ms=25.5; 3<-0(unknown) timeout n=2 ms=4.0 ; kept=2 of 2",
+        );
+        assert_eq!(
+            format_report(Duration::from_secs(2), &waits, &names, 24, 20),
+            "title waits in the last 2.0 s: 3<-0(unknown) timeout n=2 ms=4.0 ; kept=1 of 2",
+        );
+        assert_eq!(
+            format_report(Duration::from_secs(2), &waits, &names, 1, 0),
+            "title waits in the last 2.0 s: 3<-8(signal thread) event n=1 ms=25.5 ; kept=1 of 2",
         );
     }
 
