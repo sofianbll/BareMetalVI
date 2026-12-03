@@ -976,6 +976,10 @@ pub struct PassSubmission<'a, B: GraphicsBackend + ?Sized> {
     pub signals: &'a [(&'a B::Fence, u64)],
 }
 
+/// The caller verified that the one render pass has no internal command barriers.
+#[derive(Clone, Copy)]
+pub struct ParallelRenderProof;
+
 /// Why a submission was not made as submitted, and what of it did not run: the caller pays for
 /// the lost work (a dropped pass's value writes never happen, and a queue waiting on one has no
 /// other way to go on).
@@ -1036,6 +1040,16 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// Submit the same work with opt-in preparation and an optional proof for parallel encoding.
+    fn submit_ready_passes(
+        &self,
+        queue: &Self::Queue,
+        work: &PassSubmission<'_, Self>,
+        _needs_work_mark: bool,
+        _parallel: Option<ParallelRenderProof>,
+    ) -> Result<(), SubmitFailure> {
+        self.submit_passes(queue, work)
+    }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws

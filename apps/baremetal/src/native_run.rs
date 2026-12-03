@@ -467,6 +467,10 @@ unsafe impl Send for Launch {}
 /// bridged ones (the title is Windows x64), the runtime's physical-memory pools feed the GPU's
 /// pool table, and fence events signal the title's event handles.
 fn connect_gpu() {
+    tracing::info!(
+        settings = ?baremetal_core::switches::render_parallel::config(),
+        "parallel render settings"
+    );
     baremetal_gpu::descriptor::init_placed_view_index();
     baremetal_gpu::object::set_bridge(crate::native_arch::gpu_bridge());
     baremetal_hle::modules::xmem_physical::set_observer(Some(std::sync::Arc::new(PoolFeed(

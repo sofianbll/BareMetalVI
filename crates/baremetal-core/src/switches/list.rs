@@ -353,6 +353,16 @@ super::switches! {
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
     PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
         "1 prepares list payloads off the title lock. Check mode compares with the ordered path (#745, expires 2026-12-16)";
+    RENDER_PARALLEL: Enum = "off", Gpu, Experimental, Value,
+        "check permits comparisons; 1 also permits enabled parallel stages (#23, expires 2026-12-17)";
+    RENDER_PARALLEL_CHILDREN: Enum = "off", Metal, Experimental, Value,
+        "check compares draw plans; 1 encodes eligible render spans in parallel (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_DOMAINS: Enum = "off", Gpu, Experimental, Value,
+        "check observes which submissions need a copy-back acknowledgment (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_PREP: Enum = "off", Gpu, Experimental, Value,
+        "check compares root arguments prepared on helpers (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_WORKER: Enum = "off", Metal, Experimental, Value,
+        "check compares owned texture-copy packets before ordered submission (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,

@@ -1,3 +1,62 @@
+//! Effective submission modes, read once before the title starts.
+
+use super::{
+    RENDER_PARALLEL, RENDER_PARALLEL_CHILDREN, RENDER_PARALLEL_DOMAINS, RENDER_PARALLEL_PREP,
+    RENDER_PARALLEL_WORKER, ValueEvidence,
+};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Mode {
+    Off,
+    Check,
+    On,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub worker: Mode,
+    pub children: Mode,
+    pub prep: Mode,
+    pub domains: Mode,
+}
+
+pub fn config() -> &'static Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let master = RENDER_PARALLEL.read_value(|raw| parse(raw, Mode::On));
+        let check_cap = master.min(Mode::Check);
+        Config {
+            worker: RENDER_PARALLEL_WORKER.read_value(|raw| parse(raw, check_cap)),
+            children: RENDER_PARALLEL_CHILDREN.read_value(|raw| parse(raw, master)),
+            prep: RENDER_PARALLEL_PREP.read_value(|raw| parse(raw, check_cap)),
+            domains: RENDER_PARALLEL_DOMAINS.read_value(|raw| parse(raw, check_cap)),
+        }
+    })
+}
+
+fn parse(raw: Option<&str>, cap: Mode) -> (Mode, ValueEvidence) {
+    let requested = match raw {
+        None => return (Mode::Off, ValueEvidence::Default("off".into())),
+        Some("off" | "0") => Mode::Off,
+        Some("check") => Mode::Check,
+        Some("1") => Mode::On,
+        Some(_) => return (Mode::Off, ValueEvidence::Fallback("off".into())),
+    };
+    let effective = requested.min(cap);
+    let name = match effective {
+        Mode::Off => "off",
+        Mode::Check => "check",
+        Mode::On => "1",
+    };
+    let evidence = if effective == requested {
+        ValueEvidence::Accepted(name.into())
+    } else {
+        ValueEvidence::Fallback(name.into())
+    };
+    (effective, evidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
