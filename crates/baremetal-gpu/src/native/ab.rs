@@ -3,7 +3,7 @@
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -176,6 +176,30 @@ impl Controller {
     }
 }
 
+fn dump_frame(shown: bool) -> Option<(u64, u64)> {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let (wanted, path) = baremetal_metal::present::frame_dump_target()?;
+    let (frame, refusals, pixels) = super::glue::with_title(|title| {
+        let surface = title.surface()?;
+        let frame = surface.frames();
+        let refusals = title.shaders.refusals();
+        let pixels = (shown && frame == wanted).then(|| surface.read_dump()).flatten();
+        Some((frame, refusals, pixels))
+    }).flatten()?;
+    let delta = refusals.saturating_sub(REFUSALS.swap(refusals, Relaxed));
+    let (w, h, bgra) = pixels?;
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    ppm.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+    match std::fs::write(path, ppm) {
+        Ok(()) => tracing::warn!(frame, w, h, "exact frame saved"),
+        Err(error) => {
+            tracing::warn!(frame, %error, "exact frame dump failed");
+            return None;
+        }
+    }
+    Some((frame, delta))
+}
+
 pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
     static CONTROLLER: OnceLock<Option<Mutex<Controller>>> = OnceLock::new();
     let controller = CONTROLLER.get_or_init(|| {
@@ -195,7 +219,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         }))
     });
     let Some(controller) = controller else {
-        frame_time::report(None);
+        frame_time::report_capture(None, dump_frame(shown));
         return;
     };
     let mut controller = controller.lock().unwrap_or_else(|e| e.into_inner());

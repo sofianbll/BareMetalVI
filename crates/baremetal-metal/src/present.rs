@@ -131,6 +131,7 @@ pub struct Surface {
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
+    dump_ready: std::cell::Cell<bool>,
     /// `BAREMETAL_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
     display_trace: RefCell<PassTrace>,
@@ -213,9 +214,24 @@ impl GreenCount {
     }
 }
 
+/// The opt-in exact presentation requested by `FRAME_DUMP=frame:<index>,<file.ppm>`.
+pub fn frame_dump_target() -> Option<(u64, &'static std::path::Path)> {
+    static TARGET: std::sync::OnceLock<Option<(u64, std::path::PathBuf)>> = std::sync::OnceLock::new();
+    TARGET.get_or_init(|| {
+        let value = baremetal_core::switches::FRAME_DUMP.var().ok()?;
+        let (index, path) = value.strip_prefix("frame:")?.split_once(',')?;
+        let index = index.parse().ok()?;
+        (index > 0 && !path.is_empty()).then(|| (index, path.into()))
+    }).as_ref().map(|(index, path)| (*index, path.as_path()))
+}
+
 impl Surface {
     pub fn frames(&self) -> u64 {
         self.frames.get()
+    }
+
+    pub fn read_dump(&self) -> Option<(usize, usize, Vec<u8>)> {
+        self.dump_ready.replace(false).then(|| self.read_last()).flatten()
     }
 
     /// The pixels of the last presented drawable (width, height, BGRA rows), read back from its
@@ -386,6 +402,7 @@ impl PresentBackend for Metal {
             pipelines: RefCell::default(),
             last: RefCell::default(),
             frames: Default::default(),
+            dump_ready: Default::default(),
             green: Default::default(),
             display_trace: Default::default(),
         })
@@ -502,6 +519,13 @@ impl PresentBackend for Metal {
             }
             crate::frame_completion::track(&cb);
             cb.commit();
+            if frame_dump_target().is_some_and(|(index, _)| index == surface.frames.get() + 1) {
+                cb.waitUntilCompleted();
+                if cb.status() != MTLCommandBufferStatus::Completed {
+                    return Err("Metal did not complete the requested frame dump".into());
+                }
+                surface.dump_ready.set(true);
+            }
             if let Some((size, mut trace)) = display_trace {
                 let [width, height] = [target.width(), target.height()];
                 let geometry = DrawableGeometry {

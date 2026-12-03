@@ -32,7 +32,7 @@ super::switches! {
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
-        "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+        "<seconds>,<file.ppm> saves the last frame; frame:<index>,<file.ppm> saves that exact Metal presentation";
     IDLE_CURSOR_HIDE: Bool = "off", App, Experimental, Number,
         "1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16)";
     LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
@@ -545,6 +545,8 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    TWIN_LAST_TARGET: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 memoizes the last depth target twin lookup within submission planning (#23, expires 2026-12-17)";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,

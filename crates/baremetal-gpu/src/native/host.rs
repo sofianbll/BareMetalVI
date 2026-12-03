@@ -791,7 +791,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         static TWIN_LAST_TARGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let twin_last_target = *TWIN_LAST_TARGET.get_or_init(|| {
-            let on = std::env::var("BAREMETAL_TWIN_LAST_TARGET").as_deref() == Ok("1");
+            let on = baremetal_core::switches::TWIN_LAST_TARGET.on();
             if on {
                 tracing::info!("BAREMETAL_TWIN_LAST_TARGET=1");
             }
