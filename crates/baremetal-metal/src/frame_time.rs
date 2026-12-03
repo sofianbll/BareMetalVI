@@ -548,7 +548,7 @@ impl Drop for MachThreads {
 fn sample_threads() -> Option<ThreadSamples> {
     let mut ports = std::ptr::null_mut();
     let mut count = 0;
-    // SAFETY: both outputs are writable and the task port belongs to this process.
+    // SAFETY: this retrieves the current task's port without acquiring a new right.
     #[allow(deprecated)]
     let task = unsafe { libc::mach_task_self() };
     // SAFETY: the two output pointers are writable and the task port is valid.
@@ -573,7 +573,7 @@ fn sample_threads() -> Option<ThreadSamples> {
 
 fn sample_thread(port: libc::thread_act_t) -> Option<(u64, ThreadSample)> {
     let mut id = std::mem::MaybeUninit::<libc::thread_identifier_info>::uninit();
-    let mut info = std::mem::MaybeUninit::<libc::thread_extended_info>::uninit();
+    let mut info = std::mem::MaybeUninit::<libc::thread_extended_info>::zeroed();
     let mut id_count = libc::THREAD_IDENTIFIER_INFO_COUNT;
     let mut info_count = libc::THREAD_EXTENDED_INFO_COUNT;
     // SAFETY: the typed output buffers and counts match the Mach flavors; only read full results.
@@ -635,10 +635,11 @@ fn format_thread_report(elapsed: Duration, before: &ThreadSamples, after: &Threa
     line
 }
 
-fn report_threads(now: Instant) {
+fn report_threads() {
     type Sample = (Instant, Option<ThreadSamples>);
     static LAST: Mutex<Option<Sample>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
     if last.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < Duration::from_secs(1)) {
         return;
     }
@@ -847,7 +848,7 @@ pub fn report(phase: Option<Phase>) {
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
     tracing::warn!("{line}{idle}");
     if thread_trace_enabled() {
-        report_threads(now);
+        report_threads();
     }
 }
 
@@ -918,6 +919,7 @@ mod tests {
             let title = &title;
             let waiter = scope.spawn(move || {
                 TEST_THREAD_TRACE.set(true);
+                assert!(matches!(title.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
                 let start = Instant::now();
                 waiting.send(()).unwrap();
                 let guard = title.lock().unwrap();
