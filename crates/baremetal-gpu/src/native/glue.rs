@@ -2025,9 +2025,6 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
         trace_present(resource, planes);
     }
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some(mode) = baremetal_core::switches::debug_plafond::observe_present(frame) {
-        tracing::warn!(?mode, frame, "ceiling diagnostic active; picture and gameplay are invalid");
-    }
     pipeline_trace::present(frame);
     note_present_gap();
     super::exposure::presented();
@@ -2038,13 +2035,17 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
         records = super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys = planes.iter().map(|&p| p as usize);
-        if let Some(lease) = &lease {
+        let result = if let Some(lease) = &lease {
             lease.with_present_keys(keys, |keys| {
                 t.present(queue as usize, keys, Some(lease.clone()))
             })
         } else {
             t.present(queue as usize, &keys.collect::<Vec<_>>(), None)
+        };
+        if let Some(mode) = debug_plafond::observe_present(frame) {
+            tracing::warn!(?mode, frame, plafond_presentations = 0, "ceiling diagnostic active; picture and gameplay are invalid");
         }
+        result
     });
     if let Some(records) = records {
         records.log();

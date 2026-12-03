@@ -9,7 +9,8 @@ const CAPACITY: usize = 8192;
 pub(super) fn frame() -> Option<u64> {
     #[cfg(target_os = "macos")]
     if debug_plafond::active() == Some(Mode::Miroir) {
-        return Some(super::super::glue::frames_presented());
+        // Submission already owns TITLE; the surface counter would take it again.
+        return Some(debug_plafond::presented_since_arming());
     }
     None
 }

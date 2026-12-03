@@ -1145,7 +1145,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         host.backend.try_present(queue, surface, &planes)
                     }) {
                         Ok(false) => return false,
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if let Some((mode, plafond_presentations)) = baremetal_core::switches::debug_plafond::record_presented() {
+                                frame_time::maximum(Metric::CeilingPresents, plafond_presentations);
+                                if plafond_presentations == 1 || plafond_presentations.is_multiple_of(16) {
+                                    tracing::warn!(?mode, plafond_presentations, "ceiling diagnostic progress");
+                                }
+                            }
+                        }
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                     }
                 }

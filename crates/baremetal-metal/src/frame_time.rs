@@ -234,6 +234,7 @@ metrics! {
     ParallelIndirectStale => ("par_indirect_stale", Count),
     CeilingMirrorTablesReused => ("plafond_tables_reutilisees", Count),
     CeilingTextureRefreshesSkipped => ("plafond_textures_ignorees", Count),
+    CeilingPresents => ("plafond_presentations", Count),
     WaterPieces => ("water_pieces", Count),
     WaterPiecesHit => ("water_pieces_hit", Count),
     WaterPiecesUnknown => ("water_pieces_unknown", Count),

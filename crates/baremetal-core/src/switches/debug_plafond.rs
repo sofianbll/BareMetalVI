@@ -5,7 +5,7 @@ use super::{
     DEBUG_PLAFOND_MIROIR, DEBUG_PLAFOND_TEXTURES, Switch, ValueEvidence,
 };
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -25,7 +25,29 @@ const MODES: [(Mode, Switch); 5] = [
 ];
 
 const DEFAULT_START: u64 = 1800;
-static ARMED: AtomicBool = AtomicBool::new(false);
+static PROGRESS: Progress = Progress {
+    armed: AtomicBool::new(false),
+    presented: AtomicU64::new(0),
+};
+
+#[derive(Default)]
+struct Progress {
+    armed: AtomicBool,
+    presented: AtomicU64,
+}
+
+impl Progress {
+    fn arm(&self, mode: Option<Mode>, frame: u64, start: u64) -> Option<Mode> {
+        mode.filter(|_| frame >= start && !self.armed.swap(true, Ordering::AcqRel))
+    }
+
+    fn record(&self, mode: Option<Mode>) -> Option<(Mode, u64)> {
+        let mode = mode?;
+        self.armed
+            .load(Ordering::Acquire)
+            .then(|| (mode, self.presented.fetch_add(1, Ordering::Relaxed) + 1))
+    }
+}
 
 fn select(enabled: [bool; MODES.len()]) -> Result<Option<Mode>, ()> {
     let mut selected = MODES
@@ -73,13 +95,23 @@ pub fn requested() -> Option<Mode> {
 
 pub fn active() -> Option<Mode> {
     let (mode, start) = config();
-    mode.filter(|_| start == 0 || ARMED.load(Ordering::Acquire))
+    mode.filter(|_| start == 0 || PROGRESS.armed.load(Ordering::Acquire))
 }
 
 /// Return the mode once, when Present first reaches the starting frame.
 pub fn observe_present(frame: u64) -> Option<Mode> {
     let (mode, start) = config();
-    mode.filter(|_| frame >= start && !ARMED.swap(true, Ordering::AcqRel))
+    PROGRESS.arm(mode, frame, start)
+}
+
+/// Count only a presentation accepted by the backend, including headless presentations.
+pub fn record_presented() -> Option<(Mode, u64)> {
+    PROGRESS.record(requested())
+}
+
+/// Lock-free: the host reads this during submission while it owns the title mutex.
+pub fn presented_since_arming() -> u64 {
+    PROGRESS.presented.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -103,5 +135,19 @@ mod tests {
         assert_eq!(start_at(None).0, 1800);
         assert_eq!(start_at(Some("0")).0, 0);
         assert_eq!(start_at(Some("invalid")).0, 1800);
+    }
+
+    #[test]
+    fn only_a_selected_and_armed_ceiling_counts_presentations() {
+        for (mode, _) in MODES {
+            let progress = Progress::default();
+            assert_eq!(progress.record(Some(mode)), None);
+            assert_eq!(progress.arm(Some(mode), 7, 8), None);
+            assert_eq!(progress.arm(Some(mode), 8, 8), Some(mode));
+            assert_eq!(progress.arm(Some(mode), 9, 8), None);
+            assert_eq!(progress.record(None), None);
+            assert_eq!(progress.record(Some(mode)), Some((mode, 1)));
+            assert_eq!(progress.record(Some(mode)), Some((mode, 2)));
+        }
     }
 }
