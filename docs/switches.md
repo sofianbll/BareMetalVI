@@ -67,8 +67,8 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PREWARM_COMPUTE_REUSE` | bool | off | only 1 | experimental | Reuses prepared group-count compute pipelines by source digest, without loading shader translations (#808) (needs `BAREMETAL_PREWARM_FIRST`) |
 | `BAREMETAL_PREWARM_FIRST` | bool | on | unless 0 | kill switch | Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it |
 | `BAREMETAL_PREWARM_SPLIT` | bool | off | only 1 | experimental | Bounds startup compute prewarm for early binds and queues the rest (#19, review by 2026-12-17) (needs `BAREMETAL_PREWARM_FIRST`) |
-| `BAREMETAL_PREWARM_SPLIT_BUDGET_MS` | int | 12000 | value | experimental | Milliseconds to wait for priority compute pipelines, 0 to 120000; invalid values use the default (#19, review by 2026-12-17) (needs `BAREMETAL_PREWARM_SPLIT`) |
-| `BAREMETAL_PREWARM_SPLIT_PRIORITY` | int | 64 | value | experimental | Maximum early-bind compute pipelines to wait for, up to the number available; 0 queues all in background (#19, review by 2026-12-17) (needs `BAREMETAL_PREWARM_SPLIT`) |
+| `BAREMETAL_PREWARM_SPLIT_BUDGET_MS` | int | 12000 | value | experimental | Priority compute wait in ms (0 to 120000); invalid values use the default (#19, review by 2026-12-17) (needs `BAREMETAL_PREWARM_SPLIT`) |
+| `BAREMETAL_PREWARM_SPLIT_PRIORITY` | int | 64 | value | experimental | Maximum early-bind compute pipelines; 0 queues all in the background (#19, review by 2026-12-17) (needs `BAREMETAL_PREWARM_SPLIT`) |
 | `BAREMETAL_SKIP_CPU_CHECK` | bool | off | only 1 | deprecated | Skips the AVX2 check before the title runs, for CPU emulators (Windows host only) |
 | `BAREMETAL_STATS_HUD` | bool | off | number | stable | Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window |
 

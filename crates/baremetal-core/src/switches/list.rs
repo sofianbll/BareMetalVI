@@ -84,9 +84,9 @@ super::switches! {
     PREWARM_SPLIT: Bool = "off", App, Experimental, OnlyOne,
         "Bounds startup compute prewarm for early binds and queues the rest (#19, review by 2026-12-17)", requires PREWARM_FIRST;
     PREWARM_SPLIT_BUDGET_MS: Int = "12000", App, Experimental, Value,
-        "Milliseconds to wait for priority compute pipelines, 0 to 120000; invalid values use the default (#19, review by 2026-12-17)", requires PREWARM_SPLIT;
+        "Priority compute wait in ms (0 to 120000); invalid values use the default (#19, review by 2026-12-17)", requires PREWARM_SPLIT;
     PREWARM_SPLIT_PRIORITY: Int = "64", App, Experimental, Value,
-        "Maximum early-bind compute pipelines to wait for, up to the number available; 0 queues all in background (#19, review by 2026-12-17)", requires PREWARM_SPLIT;
+        "Maximum early-bind compute pipelines; 0 queues all in the background (#19, review by 2026-12-17)", requires PREWARM_SPLIT;
     SKIP_CPU_CHECK: Bool = "off", App, Deprecated, OnlyOne,
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
