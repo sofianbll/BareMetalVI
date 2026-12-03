@@ -178,7 +178,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
             samples: desc.sample_count.max(1),
             swizzle,
         },
-        crate::console::current().texture_pipes(),
+        crate::console::profile().texture_pipes(),
     )
     .ok()
 }
