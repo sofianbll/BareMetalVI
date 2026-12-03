@@ -80,7 +80,11 @@ super::switches! {
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
     PREWARM_SPLIT: Bool = "off", App, Experimental, OnlyOne,
-        "Bounds startup compute prewarm to 12 s for early binds, queues the rest (#19, review by 2026-12-17)", requires PREWARM_FIRST;
+        "Bounds startup compute prewarm for early binds and queues the rest (#19, review by 2026-12-17)", requires PREWARM_FIRST;
+    PREWARM_SPLIT_BUDGET_MS: Int = "12000", App, Experimental, Value,
+        "Milliseconds to wait for priority compute pipelines, 0 to 120000; invalid values use the default (#19, review by 2026-12-17)", requires PREWARM_SPLIT;
+    PREWARM_SPLIT_PRIORITY: Int = "64", App, Experimental, Value,
+        "Maximum early-bind compute pipelines to wait for, up to the number available; 0 queues all in background (#19, review by 2026-12-17)", requires PREWARM_SPLIT;
     SKIP_CPU_CHECK: Bool = "off", App, Deprecated, OnlyOne,
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
