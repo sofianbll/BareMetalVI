@@ -420,6 +420,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
     /// its texture; `None` where the host could make none.
     twins: RefCell<HashMap<usize, Option<Rc<Twin<B>>>>>,
+    twin_last_target: bool,
     /// Depth keys whose colour SRVs were mirrored before their writable twin existed and must be
     /// re-mirrored once the current mirror or clear lookup releases `resources` (#230).
     twin_remirror: RefCell<Vec<usize>>,
@@ -788,6 +789,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// A host over a pool table the pool observer already feeds.
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
+        static TWIN_LAST_TARGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let twin_last_target = *TWIN_LAST_TARGET.get_or_init(|| {
+            let on = std::env::var("BAREMETAL_TWIN_LAST_TARGET").as_deref() == Ok("1");
+            if on {
+                tracing::info!("BAREMETAL_TWIN_LAST_TARGET=1");
+            }
+            on
+        });
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -860,6 +869,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
+            twin_last_target,
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
@@ -5068,6 +5078,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let of_texture = |t: &Rc<B::Texture>| {
             twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
         };
+        // Commands keep the exact view alive and the guard keeps the twin map unchanged.
+        let mut last_target: Option<(*const B::Texture, Option<Rc<Twin<B>>>)> = None;
+        #[cfg(target_os = "macos")]
+        let (mut lookups, mut memo_hits) = (0, 0);
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -5110,7 +5124,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
-            let target = target.and_then(of_texture);
+            let target = target.and_then(|view| {
+                if self.twin_last_target
+                    && let Some((last, result)) = &last_target
+                    && *last == Rc::as_ptr(view)
+                {
+                    #[cfg(target_os = "macos")]
+                    {
+                        memo_hits += 1;
+                    }
+                    return result.clone();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    lookups += 1;
+                }
+                let result = of_texture(view);
+                if self.twin_last_target {
+                    last_target = Some((Rc::as_ptr(view), result.clone()));
+                }
+                result
+            });
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
             }
@@ -5154,6 +5188,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cut[k] = true;
                 pre[k] = out;
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            frame_time::count(Metric::TwinLookups, lookups);
+            frame_time::count(Metric::TwinMemoHits, memo_hits);
         }
         pre
     }
@@ -6411,6 +6450,50 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_twin_target_memo_preserves_copy_order_and_caches_misses() {
+        use super::super::vertex_tests::Capture;
+
+        let mut backend = Capture::default();
+        backend.texture_parent_formats = Some((Format::R32Float, Format::D32Float));
+        let mut h = NativeHost::new(backend);
+        let depth = Rc::new(TextureDesc::d2(Format::D32Float, 1, 1));
+        let twin = Rc::new(Twin::new(&h.backend, &depth, &depth).unwrap());
+        h.twins.borrow_mut().insert(1, Some(twin.clone()));
+        let a = Rc::new(TextureDesc::d2(Format::R32Float, 1, 1));
+        let b = Rc::new(*a); // Same parent, distinct view.
+        let miss = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1));
+        let cmds = [&a, &a, &b, &miss, &miss, &a].map(|view| Cmd::Clear {
+            color: Some((twin.planes[0].texture.clone(), [0.0; 4])),
+            depth: Some((Rc::clone(view), Some(0.0), None)),
+            rects: None,
+        });
+        let cmds = cmds.each_ref();
+
+        for (memo, checks) in [(false, 6), (true, 4)] {
+            h.twin_last_target = memo;
+            twin.newer.set(twin::DEPTH);
+            h.backend.texture_view_checks.set(0);
+            let mut cut = [false; 6];
+            let copies = h.twin_copies_before(&cmds, &mut cut);
+            let directions: Vec<Vec<bool>> = copies.iter().map(|plan| {
+                plan.iter().map(|(t, to_depth)| {
+                    assert!(Rc::ptr_eq(t, &twin));
+                    *to_depth
+                }).collect()
+            }).collect();
+            assert_eq!(
+                directions,
+                [vec![false, true], vec![false, true], vec![false, true], vec![false], vec![], vec![true]],
+            );
+            assert_eq!(cut, [true, true, true, true, false, true]);
+            assert_eq!(twin.newer.get(), twin::DEPTH);
+            assert_eq!(h.backend.texture_view_checks.get(), checks);
+            h.twin_copies_before(&cmds[..1], &mut [false]);
+            assert_eq!(h.backend.texture_view_checks.get(), checks + 1);
+        }
+    }
 
     #[test]
     fn table_check_count_uses_shader_metadata_above_default() {

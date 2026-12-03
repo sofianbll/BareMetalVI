@@ -205,6 +205,8 @@ metrics! {
     // on the targets of the render pass before them with other passes between.
     RpSameSubresource => ("rp_same_subresource", Count),
     RpRepeatTargets => ("rp_repeat_targets", Count),
+    TwinLookups => ("twin_lookups", Count),
+    TwinMemoHits => ("twin_memo_hits", Count),
 }
 
 impl Metric {
