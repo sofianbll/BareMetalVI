@@ -79,6 +79,8 @@ super::switches! {
         "Reuses prepared group-count compute pipelines by source digest, without loading shader translations (#808)", requires PREWARM_FIRST;
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
+    PREWARM_SPLIT: Bool = "off", App, Experimental, OnlyOne,
+        "Bounds startup compute prewarm to 12 s for early binds, queues the rest (#19, review by 2026-12-17)", requires PREWARM_FIRST;
     SKIP_CPU_CHECK: Bool = "off", App, Deprecated, OnlyOne,
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
@@ -360,7 +362,7 @@ super::switches! {
     PRESENT_PLANE: Int = "unset", Gpu, Diagnostic, Value,
         "Index (from 0) of the only display plane to show, which disables plane compositing";
     PREWARM_WORKERS: Int = "auto", Gpu, Experimental, Value,
-        "Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2";
+        "Shader workers (auto: fast cores minus 2); also sets split Metal startup workers, capped at 8 and available cores";
     PROBES_ASYNC: Bool = "off", Gpu, Experimental, OnlyOne,
         "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait", requires SYNC_PROBES_OFFLOCK;
     PROBE_ONCE_A_FRAME: Bool = "on", Gpu, KillSwitch, Number,

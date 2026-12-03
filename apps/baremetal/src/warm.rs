@@ -457,7 +457,7 @@ pub fn before_title() {
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
     let bound: HashSet<&str> = first.iter().copied().collect();
-    let ([cached_ok, translated, refused, damaged, cached_refused], compute) =
+    let ([cached_ok, translated, refused, damaged, cached_refused], mut compute) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
     tracing::info!(
         containers = files.len(),
@@ -471,8 +471,26 @@ pub fn before_title() {
     );
     let compiling = Instant::now();
     let shaders = compute.len();
-    PROGRESS.start(2, shaders, None);
-    let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
+    let p = if baremetal_core::switches::PREWARM_SPLIT.on() {
+        // Translation workers finish out of order. Restore the observed first-bind order.
+        let rank: std::collections::HashMap<_, _> =
+            first.iter().enumerate().map(|(i, h)| (*h, i)).collect();
+        compute.sort_by_key(|s| {
+            rank.get(s.name.strip_prefix("compute ").unwrap_or(""))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        PROGRESS.start(2, shaders.min(SPLIT_PRIORITY), None);
+        baremetal_gpu::native::prepare_compute_split(
+            compute,
+            SPLIT_PRIORITY,
+            SPLIT_BUDGET,
+            &PROGRESS.done,
+        )
+    } else {
+        PROGRESS.start(2, shaders, None);
+        baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done)
+    };
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
         shaders,
@@ -487,6 +505,11 @@ pub fn before_title() {
         "compute pipelines made before the title; starting it"
     );
 }
+
+// shortcut: the existing bind list is a cross-run order, not a first-frame trace;
+// track a startup-specific list if benchmarks show the first binds miss useful work.
+const SPLIT_PRIORITY: usize = 64;
+const SPLIT_BUDGET: Duration = Duration::from_secs(12);
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
 /// Returns cached, newly translated, newly refused, damaged and cached refusals. When given the
@@ -504,8 +527,10 @@ fn translate(
     let next = AtomicUsize::new(0);
     let kept = Mutex::new(Vec::new());
     let started = Instant::now();
+    // Split prewarm stores the ready state by DXIL and layout, not by source digest.
     let index_compute = first_binds.is_some()
         && baremetal_core::switches::PREWARM_COMPUTE_REUSE.on()
+        && !baremetal_core::switches::PREWARM_SPLIT.on()
         && !baremetal_core::switches::DUMP_ALL_SHADERS.on();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))

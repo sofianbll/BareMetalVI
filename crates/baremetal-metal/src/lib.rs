@@ -26,6 +26,8 @@ pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod metal;
 #[cfg(target_os = "macos")]
+mod compute_warmup;
+#[cfg(target_os = "macos")]
 pub mod metalfx_interpolation;
 #[cfg(target_os = "macos")]
 pub mod metalfx_temporal;
