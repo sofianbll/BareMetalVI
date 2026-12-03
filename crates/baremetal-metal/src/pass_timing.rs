@@ -12,6 +12,8 @@
 //! command buffers not sampled. A `pass timing by program` line follows: every timed pass's time
 //! added to its programs (a pass of several programs is shared among them by dispatch or draw
 //! count, an estimate), the longest first, with the share of the passes' time they hold.
+//! The sampled union counts the GPU-clock intervals in that batch of callbacks only. Its class
+//! times and overlaps do not account for unsampled work or for intervals in different batches.
 //!
 //! A device without timestamp counters at stage boundaries logs that once and times nothing. A
 //! submission split into pieces (`BAREMETAL_PASSES_PER_BUFFER`), one whose sample buffer could not
@@ -29,12 +31,16 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 
+mod coverage;
+use coverage::Class;
+
 /// How often a `pass timing` line is logged.
 const EVERY: Duration = Duration::from_secs(10);
 /// How many passes a line names.
 const TOP: usize = 12;
 /// How many programs the `by program` line names.
 const TOP_PROGRAMS: usize = 40;
+const MAX_INTERVALS: usize = 65_536;
 
 /// Whether the switch is on.
 pub(crate) fn asked() -> bool {
@@ -60,6 +66,9 @@ pub(crate) struct Totals {
     buffers: (f64, u64),
     /// Command buffers not sampled.
     unsampled: u64,
+    intervals: Vec<(u64, u64, Class)>,
+    unresolved: usize,
+    truncated: usize,
     since: Option<Instant>,
 }
 
@@ -242,8 +251,8 @@ impl Samples {
         }
     }
 
-    /// Each sampled pass's key and GPU ticks (a pass whose samples did not resolve is left out).
-    fn resolve(&self) -> Vec<(&Key, u64)> {
+    /// Each sampled pass's key and endpoints in GPU ticks (invalid samples are left out).
+    fn resolve(&self) -> Vec<(&Key, u64, u64)> {
         let n = self.keys.len();
         if n == 0 {
             return Vec::new();
@@ -260,8 +269,7 @@ impl Samples {
             .filter_map(|(i, k)| {
                 let (a, b) = (at(2 * i)?, at(2 * i + 1)?);
                 // An omitted or failed sample reads 0 or `MTLCounterErrorValue` (all ones).
-                // `checked_sub`: a sample that went backwards is dropped, never subtracted.
-                (a != 0 && b != u64::MAX).then(|| b.checked_sub(a).map(|d| (k, d))).flatten()
+                (a != 0 && b != u64::MAX && b > a).then_some((k, a, b))
             })
             .collect()
     }
@@ -278,8 +286,14 @@ impl Sink {
     pub(crate) fn add(&self, samples: &Samples, buffer_gpu_seconds: f64) {
         let times = samples.resolve();
         let mut t = self.totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (k, ticks) in times {
-            t.add(k, ticks);
+        t.unresolved += samples.keys.len() - times.len();
+        for (k, start, end) in times {
+            t.add(k, end - start);
+            if t.intervals.len() < MAX_INTERVALS {
+                t.intervals.push((start, end, k.class));
+            } else {
+                t.truncated += 1;
+            }
         }
         t.buffers.0 += buffer_gpu_seconds;
         t.buffers.1 += 1;
@@ -288,11 +302,25 @@ impl Sink {
             return;
         }
         let ns_per_tick = ns_per_tick(self.start, clocks(&self.dev));
-        let (line, programs) = report(&t, ns_per_tick);
-        *t = Totals { since: Some(Instant::now()), ..Totals::default() };
+        let finished = std::mem::replace(
+            &mut *t, Totals { since: Some(Instant::now()), ..Totals::default() },
+        );
         drop(t);
+        let t = finished;
+        let (line, programs) = report(&t, ns_per_tick);
         tracing::info!("pass timing: {line}");
         tracing::info!("pass timing by program: {programs}");
+        let coverage = coverage::coverage(&t.intervals);
+        let ms = |ticks| ticks as f64 * ns_per_tick / 1e6;
+        let [compute, render, blit, ambient, other] = coverage.exclusive.map(ms);
+        tracing::info!(
+            sampled_union_ms = ms(coverage.exclusive.iter().sum::<u64>() + coverage.overlap),
+            overlap_ms = ms(coverage.overlap), compute_ms = compute, render_ms = render,
+            blit_ms = blit, ambient_ms = ambient, other_ms = other,
+            sampled_intervals = t.intervals.len(), unresolved = t.unresolved,
+            truncated = t.truncated, unsampled_buffers = t.unsampled,
+            "pass timing sampled union"
+        );
     }
 
     /// Counts a command buffer not sampled (one the GPU failed).
@@ -348,6 +376,7 @@ fn report(t: &Totals, ns_per_tick: f64) -> (String, String) {
 pub(crate) struct Key {
     text: String,
     programs: Vec<(String, usize)>,
+    class: Class,
 }
 
 /// The key of a pass: its pipelines' names (or addresses), each once with its count, and what it
@@ -362,7 +391,14 @@ pub(crate) fn key(kind: &str, what: &str, count: usize, pipes: &[(String, usize)
         k.push_str(&format!(" +{}", pipes.len() - 4));
     }
     let programs = if pipes.is_empty() { vec![(format!("{kind} (no pipeline)"), 1)] } else { pipes.to_vec() };
-    Key { text: k, programs }
+    let class = match kind {
+        "compute" => Class::Compute,
+        "render" => Class::Render,
+        "blit" => Class::Blit,
+        "ambient" => Class::Ambient,
+        _ => Class::Other,
+    };
+    Key { text: k, programs, class }
 }
 
 /// Counts the distinct values of `ids`, in first-seen order.
