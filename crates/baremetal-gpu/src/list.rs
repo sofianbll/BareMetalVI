@@ -17,6 +17,8 @@ use crate::object::{
 };
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
+#[cfg(target_os = "macos")]
+use baremetal_metal::frame_time::{self, Metric};
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1553,7 +1555,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn begin_query(_: This, _heap: This, _kind: u32, _index: u32) {
+    #[cfg(target_os = "macos")]
+    frame_time::count(Metric::QueriesBegun, 1);
+}
+
+extern "system" fn end_query(_: This, _heap: This, _kind: u32, _index: u32) {}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1574,6 +1581,8 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    #[cfg(target_os = "macos")]
+    frame_time::count(Metric::QueryResolves, 1);
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
@@ -1589,6 +1598,11 @@ extern "system" fn resolve_queries(
     };
     if end > size {
         return;
+    }
+    // Count individual synthetic occlusion results only for an accepted resolve.
+    #[cfg(target_os = "macos")]
+    if matches!(kind, OCCLUSION | BINARY) {
+        frame_time::count(Metric::OcclusionQueries, u64::from(count));
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
@@ -2669,8 +2683,8 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
     (53, state::clear_unordered_uint as *const ()), // 0x1a8
     (54, state::clear_unordered_float as *const ()), // 0x1b0
     (55, ignored_state as *const ()),               // 0x1b8 DiscardResource
-    (28, query_mark as *const ()),                  // 0xe0 BeginQuery
-    (29, query_mark as *const ()),                  // 0xe8 EndQuery
+    (28, begin_query as *const ()),                 // 0xe0 BeginQuery
+    (29, end_query as *const ()),                   // 0xe8 EndQuery
     (30, resolve_queries as *const ()),             // 0xf0
     (78, dispatch_x as *const ()),                  // 0x270
     (98, state::dispatch_mesh_x as *const ()),      // 0x310

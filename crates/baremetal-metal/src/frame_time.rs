@@ -221,6 +221,9 @@ metrics! {
     TwinLookups => ("twin_lookups", Count),
     TwinMemoHits => ("twin_memo_hits", Count),
     RootsMoved => ("roots_moved", Count),
+    QueryResolves => ("query_resolves", Count),
+    OcclusionQueries => ("occlusion_queries", Count),
+    QueriesBegun => ("queries_begun", Count),
 }
 
 impl Metric {
