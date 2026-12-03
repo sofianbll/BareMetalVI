@@ -275,6 +275,8 @@ super::switches! {
         "1 caps live frame generations at two. check audits without waiting (#745, expires 2026-12-16)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
+    GPU_COMPACT_PLACED_INDEX: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: compact placed-view keys ([#668](https://github.com/BareMetalVI/BareMetalVI/issues/668); review 14 days after merge)";
     GPU_TIMING: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,

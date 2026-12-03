@@ -517,6 +517,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(target_os = "macos", derive(Hash))]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -543,8 +544,7 @@ pub(crate) enum View {
 /// old one go stale instead of naming whatever is made at the same address
 /// next.
 /// shortcut: views without a resource object (constant buffers, memory
-/// views, samplers) are kept for the run; they are bounded by the title's
-/// memory and sampler states.
+/// views, samplers) are kept for the run, including old copied records (#668).
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -552,6 +552,28 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    #[cfg(target_os = "macos")]
+    placed_index: Option<PlacedIndex>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct PlacedIndex {
+    hasher: std::collections::hash_map::RandomState,
+    entries: std::collections::BTreeMap<u64, u32>,
+    #[cfg(test)]
+    forced_fingerprint: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+impl PlacedIndex {
+    fn fingerprint(&self, view: &View) -> u64 {
+        #[cfg(test)]
+        if let Some(key) = self.forced_fingerprint {
+            return key;
+        }
+        std::hash::BuildHasher::hash_one(&self.hasher, view)
+    }
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -559,8 +581,42 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    #[cfg(target_os = "macos")]
+    placed_index: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+#[cfg(target_os = "macos")]
+static COMPACT_PLACED_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Selects the reverse index before any descriptors can be published.
+#[cfg(target_os = "macos")]
+pub fn init_placed_view_index() {
+    COMPACT_PLACED_ENABLED.get_or_init(|| {
+        if !baremetal_core::switches::GPU_COMPACT_PLACED_INDEX.on() {
+            return false;
+        }
+        let enabled = {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            if views.list.is_empty() {
+                views.placed_index = Some(PlacedIndex::default());
+            }
+            views.placed_index.is_some()
+        };
+        tracing::info!(enabled, "native GPU: compact placed view index");
+        enabled
+    });
+}
+
+/// Full reverse-index keys omitted, sampled only by the memory trace.
+#[cfg(target_os = "macos")]
+pub(crate) fn full_placed_keys_avoided() -> Option<usize> {
+    if COMPACT_PLACED_ENABLED.get() != Some(&true) {
+        return None;
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.placed_index.as_ref().map(|index| index.entries.len())
+}
 
 /// The view table's counts for `BAREMETAL_MEMWATCH` (#196, #668): entries appended to the list,
 /// entries reused from the free list, and entries freed. The table only grows: its length is
@@ -628,8 +684,27 @@ pub(crate) fn record(handle: u64, view: View) {
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
+    #[cfg(target_os = "macos")]
+    let mut compact_key = None;
+    #[cfg(target_os = "macos")]
+    let existing = if let Some(index) = views.placed_index.as_ref().filter(|_| matches!(&view, View::Placed(..))) {
+        let key = index.fingerprint(&view);
+        match index.entries.get(&key).copied() {
+            Some(i) if views.list[i as usize].0 == view => Some(i),
+            // Keep the first candidate; colliding views use their full keys.
+            Some(_) => views.index.get(&view).copied(),
+            None => {
+                compact_key = Some(key);
+                None
+            }
+        }
+    } else {
+        views.index.get(&view).copied()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let existing = views.index.get(&view).copied();
+    let i = match existing {
+        Some(i) => i,
         None => {
             let i = match views.free.pop() {
                 Some(i) => {
@@ -648,6 +723,13 @@ pub(crate) fn record(handle: u64, view: View) {
             for r in view.resources().into_iter().filter(|&r| r != 0) {
                 views.by_resource.entry(r).or_default().push(i);
             }
+            #[cfg(target_os = "macos")]
+            if let Some((key, index)) = compact_key.zip(views.placed_index.as_mut()) {
+                index.entries.insert(key, i);
+            } else {
+                views.index.insert(view, i);
+            }
+            #[cfg(not(target_os = "macos"))]
             views.index.insert(view, i);
             i
         }
@@ -1238,6 +1320,156 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn placed_test_process(test: &str, value: Option<&str>, phase: &str) -> String {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let switch = baremetal_core::switches::GPU_COMPACT_PLACED_INDEX;
+        command.args(["--exact", test, "--test-threads=1", "--nocapture"]);
+        command.env("TEST_PLACED_INDEX", phase);
+        command.env_remove(switch.name);
+        if let Some(value) = value {
+            command.env(switch.name, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        stdout
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_placed_index_allocates_fewer_bytes_for_equal_stock() {
+        use super::{View, record, view_counts};
+        const DISTINCT: u32 = 100_000;
+        if std::env::var("TEST_PLACED_INDEX").as_deref() == Ok("malloc") {
+            super::init_placed_view_index();
+            let mut slot = [0u32; 8];
+            let handle = slot.as_mut_ptr() as u64;
+            // Warm up the mirror path before taking the malloc baseline.
+            record(handle, View::Placed(false, [0; 14], [0; 16]));
+            let before = baremetal_metal::memory_trace::malloc_in_use().0;
+            for count in [16, DISTINCT] {
+                for sample in 0..DISTINCT {
+                    let mut desc = [0; 16];
+                    desc[10] = (sample % count) * 32;
+                    record(handle, View::Placed(false, [0; 14], desc));
+                }
+                assert_eq!(view_counts(), [u64::from(count), 0, 0]);
+                if let Some(keys) = super::full_placed_keys_avoided() {
+                    assert_eq!(keys, count as usize, "one short key per distinct address");
+                }
+            }
+            let after = baremetal_metal::memory_trace::malloc_in_use().0;
+            println!("\nPLACED_MALLOC_BYTES={}", after - before);
+            return;
+        }
+        let measure = |value| {
+            let stdout = placed_test_process(
+                "descriptor::tests::compact_placed_index_allocates_fewer_bytes_for_equal_stock",
+                Some(value), "malloc",
+            );
+            stdout.lines().find_map(|line| line.strip_prefix("PLACED_MALLOC_BYTES="))
+                .unwrap().parse::<u64>().unwrap()
+        };
+        let [off, on] = [[measure("0"), measure("0")], [measure("1"), measure("1")]];
+        println!("placed malloc bytes: off={off:?}, on={on:?}");
+        assert!(off.iter().min().unwrap().saturating_sub(*on.iter().max().unwrap()) > 4 * (1 << 20),
+                "at the same view count, the saving must exceed 4 MiB and the observed spread");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn placed_index_preserves_records_and_resource_recycling() {
+        use super::{VIEWS, VIEW_TAG, View, forget, full_placed_keys_avoided, init_placed_view_index, record, view, view_counts};
+        let phase = std::env::var("TEST_PLACED_INDEX");
+        let Ok(phase) = phase.as_deref() else {
+            let test = "descriptor::tests::placed_index_preserves_records_and_resource_recycling";
+            for value in [None, Some("0"), Some("junk"), Some("2")] {
+                placed_test_process(test, value, "legacy");
+            }
+            for phase in ["active", "without-init", "late"] {
+                placed_test_process(test, Some("1"), phase);
+            }
+            return;
+        };
+
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let base = View::Placed(false, [0; 14], [0; 16]);
+        if phase == "late" {
+            record(handle, base.clone());
+        }
+        if phase != "without-init" {
+            init_placed_view_index();
+        }
+
+        let mut inputs = vec![base, View::Placed(true, [0; 14], [0; 16])];
+        for word in 0..14 {
+            let mut resource = [0; 14];
+            resource[word] = 1;
+            inputs.push(View::Placed(false, resource, [0; 16]));
+        }
+        for word in 0..16 {
+            let mut desc = [0; 16];
+            desc[word] = 1;
+            inputs.push(View::Placed(false, [0; 14], desc));
+        }
+        let count = inputs.len() as u32;
+        for _ in 0..8 {
+            for (i, input) in inputs.iter().enumerate() {
+                record(handle, input.clone());
+                assert_eq!(slot[..3], [VIEW_TAG, i as u32, 1]);
+                assert_eq!(view(handle).as_ref(), Some(input));
+            }
+        }
+        assert_eq!(view_counts(), [u64::from(count), 0, 0]);
+        assert_eq!(full_placed_keys_avoided(), (phase == "active").then_some(count as usize));
+        assert_eq!(VIEWS.lock().unwrap().index.len(), if phase == "active" { 0 } else { count as usize });
+
+        let object = View::Shader(1, None);
+        record(handle, object.clone());
+        assert_eq!(slot[..3], [VIEW_TAG, count, 1]);
+        forget(1);
+        assert_eq!(view(handle), None);
+        record(handle, object.clone());
+        assert_eq!(slot[..3], [VIEW_TAG, count, 2]);
+        assert_eq!(view(handle), Some(object));
+        assert_eq!(view_counts(), [u64::from(count) + 1, 1, 1]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn placed_fingerprint_collisions_keep_each_exact_view() {
+        use super::{VIEWS, VIEW_TAG, View, init_placed_view_index, record, view, view_counts};
+        if std::env::var("TEST_PLACED_INDEX").as_deref() != Ok("collision") {
+            placed_test_process("descriptor::tests::placed_fingerprint_collisions_keep_each_exact_view", Some("1"), "collision");
+            return;
+        }
+        init_placed_view_index();
+        VIEWS.lock().unwrap().placed_index.as_mut().unwrap().forced_fingerprint = Some(0);
+        let values = [0, 1, 2].map(|address| {
+            let mut desc = [0; 16];
+            desc[11] = address;
+            View::Placed(false, [0; 14], desc)
+        });
+        let mut slots = [[0u32; 8]; 3];
+        let handles = slots.each_mut().map(|slot| slot.as_mut_ptr() as u64);
+        for _ in 0..2 {
+            for (i, handle) in handles.into_iter().enumerate() {
+                record(handle, values[i].clone());
+                assert_eq!(slots[i][..3], [VIEW_TAG, i as u32, 1]);
+            }
+            for (i, handle) in handles.into_iter().enumerate() {
+                assert_eq!(view(handle).as_ref(), Some(&values[i]));
+            }
+        }
+        assert_eq!(view_counts(), [3, 0, 0]);
+        let views = VIEWS.lock().unwrap();
+        assert_eq!(views.placed_index.as_ref().unwrap().entries.get(&0), Some(&0));
+        assert_eq!(views.index.len(), 2);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {

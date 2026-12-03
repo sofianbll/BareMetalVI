@@ -49,6 +49,9 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
         "memory by kind: views: {}",
         crate::descriptor::with_views(census)
     );
+    if let Some(full_placed_keys_avoided) = crate::descriptor::full_placed_keys_avoided() {
+        tracing::info!(full_placed_keys_avoided, "memory by kind: compact placed index");
+    }
     let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
     let back = crate::pipeline::read_backs();
     tracing::info!(

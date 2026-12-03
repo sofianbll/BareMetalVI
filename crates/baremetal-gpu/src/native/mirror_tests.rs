@@ -1606,6 +1606,98 @@ fn unchanged_uav_follows_remaps_and_recovers_after_an_unmapped_attempt() {
     assert_eq!((old[0], new[0]), (44, 22));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn placed_copy_survives_overwrite_heap_release_and_remap_in_one_frame() {
+    use crate::descriptor::{create_placed_uav, tests::placed_test_process};
+    if std::env::var("TEST_PLACED_INDEX").as_deref() != Ok("mirror") {
+        let run = |value| {
+            let test = concat!(module_path!(), "::placed_copy_survives_overwrite_heap_release_and_remap_in_one_frame");
+            let output = placed_test_process(test.split_once("::").unwrap().1, Some(value), "mirror");
+            output.lines().find(|line| line.starts_with("PLACED_MIRROR=")).unwrap().to_owned()
+        };
+        assert_eq!(run("0"), run("1"));
+        return;
+    }
+
+    crate::descriptor::init_placed_view_index();
+    let frame = crate::frame::current();
+    let h = NativeHost::new(Recording::default());
+    let mut pages = [vec![0u32; 16384], vec![0u32; 16384]];
+    let pools = std::array::from_fn::<_, 2, _>(|i| PoolInfo {
+        id: i + 1,
+        base: pages[i].as_mut_ptr() as usize,
+        len: pages[i].len() * 4,
+        memory_entry: None,
+    });
+    for pool in &pools {
+        h.memory.pool_created(pool);
+    }
+    let address = 4 * pools[0].len;
+    h.memory.mapped(address, pools[0].len, &pools[0], 0);
+
+    let mut source = Box::new([0u32; 8]);
+    let mut destination = Box::new([0u32; 8]);
+    let src = source.as_mut_ptr() as u64;
+    let dst = destination.as_mut_ptr() as u64;
+    let src_heap = h.heap(HeapKind::Resource, src, 1).unwrap();
+    let mut res = [0; 14];
+    res[0] = 1;
+    let write_view = |slot, offset: u32| {
+        let mut desc = [0; 16];
+        (desc[1], desc[4], desc[8], desc[10]) = (1, 1, 1, address as u32 + offset);
+        create_placed_uav(std::ptr::null_mut(), &res, &desc, slot);
+    };
+    write_view(src, 0);
+    let a = record_at(src);
+    let saved = *source;
+    write_view(src, 32);
+    assert_ne!(record_at(src), a);
+    assert!(h.mirror(src).unwrap());
+    assert_eq!(src_heap.heap.borrow()[&0], (pools[0].base + 32, 4));
+    h.drop_heap(src);
+    assert!(h.heap_at(src).is_none());
+    drop(src_heap);
+    drop(source);
+
+    let heap = h.heap(HeapKind::Resource, dst, 1).unwrap();
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    destination.copy_from_slice(&saved);
+    assert_eq!(record_at(dst), a);
+    let put = |pool: &PoolInfo, value| {
+        h.remirror_tables(&roots, None);
+        let (ptr, size) = heap.heap.borrow()[&0];
+        assert_eq!((ptr, size), (pool.base, 4));
+        // SAFETY: the target just checked is the first word of the pool's live vector.
+        unsafe { (ptr as *mut u32).write(value) };
+        size
+    };
+    let first = put(&pools[0], 11);
+    h.memory.mapped(address, pools[1].len, &pools[1], 0);
+    let remapped = put(&pools[1], 22);
+    write_view(dst, 0);
+    assert_eq!(record_at(dst), a, "re-registering A must find its old token");
+    let registered = put(&pools[1], 33);
+
+    // An object view also keeps its token while registration changes its write target.
+    let object = 1;
+    let other_address = address + pools[1].len;
+    h.memory.mapped(other_address, pools[0].len, &pools[0], 0);
+    let register = |addr| h.register_buffer(object, addr as u64, 4);
+    register(address);
+    crate::descriptor::record(dst, crate::descriptor::View::Unordered(object, 0, None));
+    let object_record = record_at(dst);
+    put(&pools[1], 44);
+    register(other_address);
+    put(&pools[0], 55);
+    assert_eq!(record_at(dst), object_record);
+    assert_eq!((pages[0][0], pages[1][0]), (55, 44));
+    assert_eq!(crate::frame::current(), frame);
+    h.drop_heap(dst);
+    println!("\nPLACED_MIRROR={a:?}:{first},{remapped},{registered}:{object_record:?}:{}:{}",
+             pages[0][0], pages[1][0]);
+}
+
 #[test]
 fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
     let h = NativeHost::new(Recording::default());
