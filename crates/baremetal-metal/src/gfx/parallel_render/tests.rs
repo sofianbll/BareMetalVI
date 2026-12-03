@@ -1,6 +1,6 @@
 use super::*;
 use crate::backend::{HeapAccess, Heaps, RootArgs};
-use crate::gfx::FLIGHTS_IN_TESTS;
+use crate::gfx::{FLIGHTS_IN_TESTS, Texture};
 use crate::resources::{
     ColorTarget, DrawState, Format, GraphicsBackend, ResourceBackend, TextureDesc,
 };
@@ -14,6 +14,7 @@ const CLEAR: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
 #[test]
 fn parallel_children_follow_creation_order_even_when_the_second_finishes_first() {
     let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+    let _pool = SubmitPool::push();
     let metal = Metal::new().expect("Metal device").with_private_targets(0);
     let queue = metal.create_queue().unwrap();
     let color = TextureDesc {
@@ -67,6 +68,26 @@ fn parallel_children_follow_creation_order_even_when_the_second_finishes_first()
         Ok(ParallelEncode::NotStarted),
     );
     finish(&check_cb);
+    assert_eq!(pixels(&metal, &parallel), initial);
+
+    let failed = metal.new_command_buffer(&queue).unwrap();
+    assert!(
+        try_encode_children_with(
+            &failed,
+            &descriptor,
+            &pass,
+            ParallelMode::On,
+            &target_only,
+            |child, phase| {
+                if matches!((child, phase), (1, ChildPhase::Enter)) {
+                    panic!("injected child failure");
+                }
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(failed.status(), MTLCommandBufferStatus::NotEnqueued);
+    drop(failed);
     assert_eq!(pixels(&metal, &parallel), initial);
 
     let (a_entered, a_arrived) = mpsc::channel();
@@ -213,11 +234,11 @@ fn solid_pipelines(metal: &Metal) -> [RenderPipeline; 2] {
         r#"
         #include <metal_stdlib>
         using namespace metal;
-        vertex float4 fullscreen(uint i [[vertex_id]]) {
+        vertex float4 test_fullscreen(uint i [[vertex_id]]) {
             return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
         }
-        fragment float4 green() { return float4(0.0, 1.0, 0.0, 1.0); }
-        fragment float4 red() { return float4(1.0, 0.0, 0.0, 1.0); }
+        fragment float4 test_green() { return float4(0.0, 1.0, 0.0, 1.0); }
+        fragment float4 test_red() { return float4(1.0, 0.0, 0.0, 1.0); }
         "#,
     );
     let library = metal
@@ -225,9 +246,9 @@ fn solid_pipelines(metal: &Metal) -> [RenderPipeline; 2] {
         .newLibraryWithSource_options_error(&source, None)
         .unwrap();
     let vertex = library
-        .newFunctionWithName(&NSString::from_str("fullscreen"))
+        .newFunctionWithName(&NSString::from_str("test_fullscreen"))
         .unwrap();
-    ["green", "red"].map(|name| {
+    ["test_green", "test_red"].map(|name| {
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(Some(&vertex));
         let fragment = library
