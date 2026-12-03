@@ -220,6 +220,7 @@ metrics! {
     TargetsVerifyDiffs => ("targets_verify_diffs", Count),
     TwinLookups => ("twin_lookups", Count),
     TwinMemoHits => ("twin_memo_hits", Count),
+    RootsMoved => ("roots_moved", Count),
 }
 
 impl Metric {

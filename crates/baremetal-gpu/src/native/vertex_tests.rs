@@ -29,6 +29,8 @@ fn a_draw_with_only_vertex_slot_two_submits_its_buffer() {
     assert_eq!(*host.backend.draws.borrow(), [vec![(2, 0x40000, 0x40100)]]);
 }
 
+type CapturedDrawRoots = (Vec<u8>, Option<Vec<u8>>);
+
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
@@ -36,6 +38,7 @@ pub(super) struct Capture {
     pub(super) texture_view_checks: std::cell::Cell<u64>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
+    pub(super) draw_roots: RefCell<Vec<CapturedDrawRoots>>,
     compute_barriers: RefCell<Vec<Vec<bool>>>,
     render_barriers: RefCell<Vec<bool>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
@@ -88,6 +91,10 @@ impl GraphicsBackend for Capture {
                 Pass::Render(render) => {
                     self.render_barriers.borrow_mut().push(render.barrier_before);
                     for draw in &render.draws {
+                        self.draw_roots.borrow_mut().push((
+                            draw.root.0.clone(),
+                            draw.fragment_root.as_ref().map(|root| root.0.clone()),
+                        ));
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
                                 .iter()
@@ -214,7 +221,7 @@ impl ResourceBackend for Capture {
 }
 
 /// A pool of real memory shown to the "title" at an alias, the way `title_tests` makes one.
-fn aliased_pool(host: &NativeHost<Capture>, mem: &[u8]) -> u64 {
+pub(super) fn aliased_pool(host: &NativeHost<Capture>, mem: &[u8]) -> u64 {
     let base = mem.as_ptr() as usize;
     let alias = (base + 0x8000_0000) & !0xfff;
     let pool = PoolInfo { id: 1, base, len: mem.len(), memory_entry: None };

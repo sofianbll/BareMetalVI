@@ -316,6 +316,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`BAREMETAL_RECORD_LOADS=0`, or `BAREMETAL_DENSE_ENTRIES=0`: always through the kernel).
     record_loads: bool,
+    move_draw_roots: bool,
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
     prep_scope: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
@@ -825,6 +826,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache_working: RefCell::default(),
             dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
+            move_draw_roots: {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| {
+                    let on = std::env::var("BAREMETAL_GPU_MOVE_DRAW_ROOTS").as_deref() == Ok("1");
+                    if on {
+                        tracing::info!("BAREMETAL_GPU_MOVE_DRAW_ROOTS=1");
+                    }
+                    on
+                })
+            },
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
             descriptor_reuse: Reuse::configured().map(RefCell::new),
@@ -5823,6 +5834,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.count_target_repeats(&cmds, &groups, &cut, same_texels);
         }
 
+        // Take just the draw roots before residency and the passes borrow the rest of each Prep.
+        // Groups visit draws in command order, including the already expanded indirect records.
+        let mut draw_roots = self.move_draw_roots.then(|| {
+            #[cfg(target_os = "macos")]
+            let mut moved = 0;
+            let roots: Vec<_> = cmds.iter().zip(&mut preps).filter_map(|(cmd, p)| {
+                if !matches!(cmd, Cmd::Draw { .. }) {
+                    return None;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    moved += u64::from(!p.root.0.is_empty());
+                    moved += u64::from(p.ps_root.as_ref().is_some_and(|root| !root.0.is_empty()));
+                }
+                Some((std::mem::take(&mut p.root), p.ps_root.take()))
+            }).collect();
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::RootsMoved, moved);
+            roots.into_iter()
+        });
+
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
         let mut buffers: Vec<&B::Buffer> = Vec::new();
         for p in &preps {
@@ -6082,12 +6114,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 else {
                                     unreachable!()
                                 };
+                                let (root, fragment_root) = match &mut draw_roots {
+                                    Some(roots) => roots.next().expect("one root pair per prepared draw"),
+                                    None => (preps[k].root.clone(), preps[k].ps_root.clone()),
+                                };
                                 Draw {
                                     pipeline: &**pso,
                                     topology: *topology,
                                     state: *state,
-                                    root: preps[k].root.clone(),
-                                    fragment_root: preps[k].ps_root.clone(),
+                                    root,
+                                    fragment_root,
                                     object_root: None,
                                     heaps: match &preps[k].heap {
                                         Some(m) => Heaps {
@@ -6119,6 +6155,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             });
         }
+        debug_assert!(draw_roots.as_ref().is_none_or(|roots| roots.len() == 0));
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]
         drop(build);
@@ -6524,6 +6561,44 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_draw_roots_delivers_the_same_bytes_for_direct_and_indirect_draws() {
+        use super::super::vertex_tests::{Capture, aliased_pool};
+        use baremetal_shader::{RootType, emit::UserData};
+
+        let mut h = NativeHost::new(Capture::default());
+        let mem = vec![0u8; 0x4000].into_boxed_slice();
+        let alias = aliased_pool(&h, &mem);
+        let mut list = NativeList::default();
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+        list.set_graphics_root_constants(0, &[0x1234_5678, 0x90ab_cdef]);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.fill(alias, 8, 0);
+
+        let stage = |dword| Binding {
+            dwords: 4,
+            user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword }],
+            ..Binding::default()
+        };
+        list.set_graphics_binding(Some(Rc::new(Binding { ps: Some(Rc::new(stage(1))), ..stage(0) })));
+        list.indirect_records(alias + 0x100, 16, 2, None, |l, rec, _| l.draw_indirect(rec, false)).unwrap();
+        let split = (
+            RootArgs::default().constants(&[0x1234_5678, 0, 0, 0]).0,
+            Some(RootArgs::default().constants(&[0x90ab_cdef, 0, 0, 0]).0),
+        );
+        let expected = [
+            (RootArgs::default().constants(&[0x1234_5678, 0x90ab_cdef]).0, None),
+            split.clone(),
+            split,
+        ];
+        for enable in [false, true] {
+            h.move_draw_roots = enable;
+            h.execute(&(), &[&list], &[], &[]).unwrap();
+            assert_eq!(h.backend.draw_roots.take(), expected);
+        }
+    }
 
     #[test]
     fn last_twin_target_memo_preserves_copy_order_and_caches_misses() {
