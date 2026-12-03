@@ -483,6 +483,7 @@ fn start_timer() {
             let _ = fence_wait_sleep();
             let _ = super::target_cache::mode();
             let _ = super::target_cache::max_entries();
+            let _ = record_spin_us();
             let completion_wake = idle_check && super::timer_wake::enabled();
             if completion_wake {
                 super::timer_wake::install();
@@ -4056,7 +4057,74 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
     }
 }
 
+fn parse_record_spin_us(value: Option<&str>) -> Option<u64> {
+    value.map(|v| v.trim().parse::<u64>().unwrap_or(0).min(200))
+}
+
+#[test]
+fn debug_record_spin_setting_preserves_zero_and_caps_delay() {
+    assert_eq!(parse_record_spin_us(None), None);
+    assert_eq!(parse_record_spin_us(Some("0")), Some(0));
+    assert_eq!(parse_record_spin_us(Some("bad")), Some(0));
+    assert_eq!(parse_record_spin_us(Some("50")), Some(50));
+    assert_eq!(parse_record_spin_us(Some("500")), Some(200));
+}
+
+fn record_spin_us() -> Option<u64> {
+    static US: OnceLock<Option<u64>> = OnceLock::new();
+    *US.get_or_init(|| {
+        let value = match std::env::var("BAREMETAL_DEBUG_RECORD_SPIN_US") {
+            Ok(value) => parse_record_spin_us(Some(&value)),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => Some(0),
+        };
+        if let Some(us) = value {
+            tracing::info!("BAREMETAL_DEBUG_RECORD_SPIN_US={us}");
+        }
+        value
+    })
+}
+
+#[inline]
+fn record_spin() {
+    if let Some(us) = record_spin_us() {
+        run_record_spin(us);
+    }
+}
+
+#[cold]
+fn run_record_spin(us: u64) {
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static SPIN_US: AtomicU64 = AtomicU64::new(0);
+    let origin = *ORIGIN.get_or_init(Instant::now);
+    let start = Instant::now();
+    if us != 0 {
+        let delay = Duration::from_micros(us);
+        while start.elapsed() < delay {
+            std::hint::spin_loop();
+        }
+        SPIN_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    let at = origin.elapsed().as_micros() as u64;
+    let last = LAST_US.load(Ordering::Relaxed);
+    if at.saturating_sub(last) >= 5_000_000
+        && LAST_US.compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        // shortcut: the diagnostic tolerates races at interval boundaries, use a joined snapshot for exact accounting.
+        let n = CALLS.swap(0, Ordering::Relaxed);
+        let ms = SPIN_US.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let secs = (at - last) as f64 / 1e6;
+        tracing::info!("record spin in the last {secs:.1} s: calls={n} spin_ms={ms:.1}");
+    }
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    record_spin();
     if super::list_local::try_dispatch(this, x, y, z) {
         return;
     }
@@ -4110,6 +4178,7 @@ pub(crate) fn refuse_mesh(reason: super::title::MeshRefusal, indirect: bool) {
 
 /// Mesh work uses graphics root arguments and targets, with counts kept on the GPU for indirect work.
 pub(crate) fn dispatch_mesh(this: This, groups: [u32; 3], record: Option<u64>) {
+    record_spin();
     dispatch_mesh_from(this, groups, record, None, (0, 1));
 }
 
@@ -5345,6 +5414,7 @@ fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
 pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
+    record_spin();
     if super::list_local::try_dispatch_threads(this, threads) {
         return;
     }
@@ -5774,6 +5844,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    record_spin();
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
@@ -5843,6 +5914,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 /// `mesh=` as before.
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    record_spin();
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
@@ -5908,6 +5980,7 @@ pub(crate) fn execute_indirect(
     count: Option<u64>,
 ) -> bool {
     use crate::signature::Command;
+    record_spin();
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
         Command::DispatchMesh => {
