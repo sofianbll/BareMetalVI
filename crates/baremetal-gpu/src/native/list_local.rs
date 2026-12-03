@@ -688,10 +688,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
             }
         }
     }
-    let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
-    for seg in &held {
-        scan.visit_native_list(t, seg);
-    }
+    t.visit_held_heap_draw_sources(&mut scan);
     t.finish_heap_draw_scan(scan);
 }
 
