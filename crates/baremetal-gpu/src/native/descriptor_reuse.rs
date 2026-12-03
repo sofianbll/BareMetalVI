@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Class {
-    Same,
+    SameFrame,
+    SameEarlier,
     Bytes,
     Deps,
     New,
@@ -26,14 +27,15 @@ pub(super) enum Path {
 struct Seen {
     bytes: [u8; 12],
     deps: Dependencies,
-    _frame: u64,
+    frame: u64,
 }
 
 pub(super) struct Reuse {
     history: HashMap<(u64, usize), Seen>,
     cap: usize,
-    counts: [[u64; 4]; 4],
+    counts: [[u64; Class::New as usize + 1]; 4],
     read: u64,
+    pub(super) tables: u64,
     over_cap: u64,
     frame: u64,
     last_frame: u64,
@@ -67,8 +69,9 @@ impl Reuse {
         Self {
             history: HashMap::new(),
             cap,
-            counts: [[0; 4]; 4],
+            counts: Default::default(),
             read: 0,
+            tables: 0,
             over_cap: 0,
             frame: 0,
             last_frame: 0,
@@ -90,7 +93,7 @@ impl Reuse {
         let sample = Seen {
             bytes,
             deps,
-            _frame: self.frame,
+            frame: self.frame,
         };
         let full = self.history.len() >= self.cap;
         use std::collections::hash_map::Entry;
@@ -101,8 +104,10 @@ impl Reuse {
                     Class::Bytes
                 } else if prev.deps != deps {
                     Class::Deps
+                } else if prev.frame == self.frame {
+                    Class::SameFrame
                 } else {
-                    Class::Same
+                    Class::SameEarlier
                 }
             }
             Entry::Vacant(entry) if !full => {
@@ -139,6 +144,7 @@ impl Reuse {
     }
 
     pub(super) fn present(&mut self) {
+        // One boundary per PresentX, not per submission or frame-origin tick.
         self.frame += 1;
         let elapsed = self.last.elapsed();
         if elapsed < Duration::from_secs(1) {
@@ -147,26 +153,28 @@ impl Reuse {
         self.last = Instant::now();
         let frames = self.frame - std::mem::replace(&mut self.last_frame, self.frame);
         let read = std::mem::take(&mut self.read);
+        let tables = std::mem::take(&mut self.tables);
         let over_cap = std::mem::take(&mut self.over_cap);
         let entries = self.history.len();
         let [sk, qb, qo, g] = std::mem::take(&mut self.counts);
-        let [ms, mb, md, mn] = std::array::from_fn(|i| qb[i] + qo[i] + g[i]);
+        let [same_frame, same_earlier, mb, md, mn] = std::array::from_fn(|i| qb[i] + qo[i] + g[i]);
+        let ms = same_frame + same_earlier;
         tracing::info!(
-            "descriptor reuse in the last {:.1} s: frames {frames}, read {read}, skipped same {} bytes {} deps {} new {}, mirrored same {ms} bytes {mb} deps {md} new {mn}, quick_buffer same {} changed {} new {}, quick_other same {} changed {} new {}, general same {} changed {} new {}, over_cap {over_cap}, entries {entries}",
+            "descriptor reuse in the last {:.1} s: frames {frames}, read {read}, skipped same {} bytes {} deps {} new {}, mirrored same {ms} bytes {mb} deps {md} new {mn}, quick_buffer same {} changed {} new {}, quick_other same {} changed {} new {}, general same {} changed {} new {}, over_cap {over_cap}, entries {entries}, mirrored same_frame {same_frame} same_earlier {same_earlier}, tables {tables}",
             elapsed.as_secs_f64(),
-            sk[0],
-            sk[1],
+            sk[0] + sk[1],
             sk[2],
             sk[3],
-            qb[0],
-            qb[1] + qb[2],
-            qb[3],
-            qo[0],
-            qo[1] + qo[2],
-            qo[3],
-            g[0],
-            g[1] + g[2],
-            g[3],
+            sk[4],
+            qb[0] + qb[1],
+            qb[2] + qb[3],
+            qb[4],
+            qo[0] + qo[1],
+            qo[2] + qo[3],
+            qo[4],
+            g[0] + g[1],
+            g[2] + g[3],
+            g[4],
         );
     }
 }
@@ -186,14 +194,16 @@ mod tests {
         let a = [0; 12];
         let b = [1; 12];
         assert_eq!(trace.observe((1, 0), a, deps), Some(Class::New));
-        assert_eq!(trace.observe((1, 0), a, deps), Some(Class::Same)); // same frame
+        assert_eq!(trace.observe((1, 0), a, deps), Some(Class::SameFrame));
         assert_eq!(trace.observe((1, 0), b, deps), Some(Class::Bytes));
         trace.present();
         let remap = Dependencies { memory: 2, ..deps };
         assert_eq!(trace.observe((1, 0), b, remap), Some(Class::Deps));
         assert_eq!(trace.observe((2, 0), b, remap), Some(Class::New)); // new nonce, same slot/bytes
         assert_eq!(trace.observe((1, 1), b, remap), None);
-        assert_eq!(trace.observe((1, 0), b, remap), Some(Class::Same));
+        trace.present();
+        assert_eq!(trace.observe((1, 0), b, remap), Some(Class::SameEarlier));
+        assert_eq!(trace.observe((1, 0), b, remap), Some(Class::SameFrame));
         assert_eq!(trace.over_cap, 1);
         trace.forget(1);
         assert_eq!(trace.observe((2, 1), b, remap), Some(Class::New));

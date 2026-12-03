@@ -3738,6 +3738,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut observations = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
+            if TRACE_REUSE {
+                // Count root table visits, including clean hits, not the batch's merged ranges.
+                reuse.as_deref_mut().unwrap().tables += 1;
+            }
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
