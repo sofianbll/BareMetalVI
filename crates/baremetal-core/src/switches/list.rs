@@ -37,6 +37,8 @@ super::switches! {
         "Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
+    LIFT_DIV64_HI_ZERO: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 uses a 64-bit divide for register DIV when RDX is zero (#745, expires 14 days after merge)";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
         "Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16)";
     LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,

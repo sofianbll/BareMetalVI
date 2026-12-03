@@ -980,9 +980,19 @@ impl L<'_> {
                     (32, true) => format!(
                         "s64 n = (s64)(((u64)(u32)r2 << 32) | (u32)r0); s64 d = (s32){s}; if (!d || n / d > INT32_MAX || n / d < INT32_MIN) RT_DE({ip:#x}ull, d != 0); r0 = (u32)(s32)(n / d); r2 = (u32)(s32)(n % d);"
                     ),
-                    (_, false) => format!(
-                        "unsigned __int128 n = ((unsigned __int128)r2 << 64) | r0; u64 d = {s}; if (!d || n / d > ~0ull) RT_DE({ip:#x}ull, d != 0); r0 = (u64)(n / d); r2 = (u64)(n % d);"
-                    ),
+                    (_, false) => {
+                        let wide = format!(
+                            "unsigned __int128 n = ((unsigned __int128)r2 << 64) | r0; u64 d = {s}; if (!d || n / d > ~0ull) RT_DE({ip:#x}ull, d != 0); r0 = (u64)(n / d); r2 = (u64)(n % d);"
+                        );
+                        if bits == 64
+                            && i.op0_kind() == OpKind::Register
+                            && baremetal_core::switch_on!(baremetal_core::switches::LIFT_DIV64_HI_ZERO)
+                        {
+                            self.emit(&format!("if (r2 == 0) {{ u64 lo = r0, d = {s}; if (!d) RT_DE({ip:#x}ull, 0); u64 q = lo / d; r2 = lo - q*d; r0 = q; }} else {{ {wide} }}"));
+                            return Ok(());
+                        }
+                        wide
+                    }
                     (_, true) => format!(
                         "__int128 n = (__int128)(((unsigned __int128)r2 << 64) | r0); s64 d = (s64){s}; if (!d) RT_DE({ip:#x}ull, d != 0); __int128 q = n / d; if (q > INT64_MAX || q < INT64_MIN) RT_DE({ip:#x}ull, d != 0); r0 = (u64)(s64)q; r2 = (u64)(s64)(n % d);"
                     ),
