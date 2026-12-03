@@ -24,6 +24,7 @@ use super::host::NativeHost;
 use super::memory::PoolTable;
 use super::list::NativeList;
 use super::title::Title;
+use baremetal_core::switches::debug_plafond;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -41,6 +42,7 @@ mod attachments;
 pub(crate) mod bake;
 mod in_title;
 mod staging;
+mod texture_ceiling;
 #[cfg(target_os = "macos")]
 mod volume_mips;
 
@@ -3366,7 +3368,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// found changed since. (`glue::submit` takes the same steps, the middle one without the
     /// host's lock.)
     pub fn sync_dirty(&mut self) {
-        let jobs = self.sync_jobs();
+        let jobs = self
+            .ceiling_texture_jobs(debug_plafond::active())
+            .unwrap_or_else(|| self.sync_jobs());
         self.sync(jobs);
     }
 
@@ -6141,6 +6145,9 @@ mod drop_top_mip_tests {
         assert_eq!(host_mip_range(4, 3, 2, 11), (2, 3));
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod texture_ceiling_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod offlock_probe_tests {

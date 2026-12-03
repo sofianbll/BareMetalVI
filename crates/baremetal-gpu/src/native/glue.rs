@@ -14,6 +14,7 @@ use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
+use baremetal_core::switches::debug_plafond;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -795,7 +796,11 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
             // first submission of a frame takes a round of probes; the others sync what is already
             // known dirty or not loaded (`Title::take_probe_round`).
             let frame = crate::frame::current();
-            let jobs = if let Some(w) = worker {
+            let jobs = if let Some(jobs) = t.ceiling_texture_jobs(debug_plafond::active()) {
+                // Reap the job from before the threshold, but don't apply or start a probe round.
+                drop(finished);
+                jobs
+            } else if let Some(w) = worker {
                 let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
                 let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
