@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 
 mod list;
 mod observability;
+pub mod render_parallel;
 
 pub use list::*;
 pub use observability::{ValueEvidence, log_supplied};
