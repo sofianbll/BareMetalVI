@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
@@ -46,6 +46,8 @@ enum Retired {
     Render(Rc<MetalRenderPipeline>),
     Binding(Rc<Binding>),
     Root(Root<Metal>),
+    #[cfg(test)]
+    DropProbe(Box<dyn Send>),
 }
 
 // SAFETY: `Retired` values are moved by value into `RETIRED` without cloning, dropping, or
@@ -54,9 +56,22 @@ enum Retired {
 unsafe impl Send for Retired {}
 
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
+// Only an empty queue observed under RETIRED may clear this hint.
+static RETIRED_MAY_HAVE_WORK: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+fn retired_skip_empty() -> bool {
+    // A publisher and a drainer must agree for the entire process.
+    baremetal_core::switch_on!(baremetal_core::switches::RETIRED_SKIP_EMPTY)
+}
 
 fn retire(item: Retired) {
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+    let skip_empty = retired_skip_empty();
+    let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    if skip_empty {
+        RETIRED_MAY_HAVE_WORK.store(true, Ordering::Release);
+    }
+    q.push(item);
 }
 
 fn retire_heap(rc: Rc<NativeHeap<Metal>>) {
@@ -82,10 +97,19 @@ pub(super) fn retire_root(root: Root<Metal>) {
 
 /// Drops all retired `Rc`-bearing objects. Caller MUST hold `TITLE`.
 pub(super) fn drain_retired() {
+    let skip_empty = retired_skip_empty();
+    if skip_empty && !RETIRED_MAY_HAVE_WORK.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        tracing::trace!(retired_mutex_skipped = 1u64, "empty retired queue");
+        return;
+    }
     loop {
         let batch = {
             let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
+                if skip_empty {
+                    RETIRED_MAY_HAVE_WORK.store(false, Ordering::Release);
+                }
                 break;
             }
             std::mem::take(&mut *q)
@@ -1467,6 +1491,105 @@ mod tests {
     use baremetal_shader::native::HwStage;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn retired_on_drop(f: impl FnOnce() + Send + 'static) -> Retired {
+        struct OnDrop<F: FnOnce()>(Option<F>);
+
+        impl<F: FnOnce()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                self.0.take().unwrap()();
+            }
+        }
+
+        Retired::DropProbe(Box::new(OnDrop(Some(f))))
+    }
+
+    #[test]
+    fn retired_nested_and_late_drops() {
+        let title = glue::lock_for_test();
+        let holder = std::thread::current().id();
+        let timeout = Duration::from_secs(5);
+        let (events_tx, events_rx) = mpsc::channel();
+        let notify = |item: &'static str| {
+            let events = events_tx.clone();
+            move || {
+                let _ = events.send((item, std::thread::current().id()));
+            }
+        };
+        let (dropping_a_tx, dropping_a_rx) = mpsc::channel();
+        let (c_published_tx, c_published_rx) = mpsc::channel();
+        let note_c = notify("C");
+        let worker_c = std::thread::spawn(move || {
+            if dropping_a_rx.recv_timeout(timeout).is_ok() {
+                retire(retired_on_drop(note_c));
+                let _ = c_published_tx.send(());
+            }
+        });
+        let (note_a, note_b) = (notify("A"), notify("B"));
+        std::thread::spawn(move || {
+            retire(retired_on_drop(move || {
+                retire(retired_on_drop(note_b));
+                if dropping_a_tx.send(()).is_ok() && c_published_rx.recv_timeout(timeout).is_ok() {
+                    note_a();
+                }
+            }));
+        })
+        .join()
+        .unwrap();
+
+        drain_retired();
+        let mut before_exit: Vec<_> = events_rx.try_iter().collect();
+        worker_c.join().unwrap();
+
+        let note_d = notify("D");
+        std::thread::spawn(move || retire(retired_on_drop(note_d))).join().unwrap();
+        let early = events_rx.try_recv();
+        drop(title);
+
+        before_exit.sort_unstable_by_key(|&(item, _)| item);
+        assert_eq!(before_exit, [("A", holder), ("B", holder), ("C", holder)]);
+        assert_eq!(early, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(events_rx.try_iter().collect::<Vec<_>>(), [("D", holder)]);
+    }
+
+    #[test]
+    #[ignore = "run alone in a fresh process to exercise the first drain"]
+    fn retired_empty_drain_locking() {
+        fn bypasses_held_queue(warm: bool) -> bool {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (check_tx, check_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let title = warm.then(glue::lock_for_test);
+                ready_tx.send(()).unwrap();
+                check_rx.recv().unwrap();
+                if warm {
+                    drain_retired();
+                } else {
+                    drop(glue::lock_for_test());
+                }
+                done_tx.send(()).unwrap();
+                drop(title);
+            });
+            let timeout = Duration::from_secs(2);
+            ready_rx.recv_timeout(timeout).expect("worker ready to check RETIRED");
+            let queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = check_tx.send(());
+            let done = done_rx.recv_timeout(timeout);
+            drop(queue);
+            worker.join().unwrap();
+            sent.unwrap();
+            match done {
+                Ok(()) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                Err(err) => panic!("worker did not check RETIRED: {err}"),
+            }
+        }
+
+        assert!(!bypasses_held_queue(false), "the first drain must take RETIRED");
+        let enabled = std::env::var("BAREMETAL_RETIRED_SKIP_EMPTY").as_deref() == Ok("1");
+        assert_eq!(bypasses_held_queue(true), enabled, "bypass after an empty drain");
+    }
 
     const VS_POINT: &[u32] = &[
         0x7E04_0280, // v_mov_b32 v2, 0
