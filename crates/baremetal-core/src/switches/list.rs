@@ -54,7 +54,7 @@ super::switches! {
     LIFT_PGO: String = "unset", App, Experimental, Value,
         "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
     LIFT_SEH_DELTA_SPILL: Bool = "off", App, Experimental, OnlyOne,
-        "Lift input: 1 spills only the changed register between pairs of stack loads at SEH marks (#745, expires 14 days after merge)";
+        "Lift input: 1 spills just the changed register between paired SEH stack loads (#745, expires 14 days after merge)";
     LIFT_TAIL_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
         "Lift input: 1 uses the ABI spill for proven two-instruction tail thunks (#745, expires 2026-12-16)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
@@ -304,7 +304,7 @@ super::switches! {
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
     MEMWATCH: Int = "unset", Gpu, Diagnostic, Value,
-        "Seconds between one lock-free memory sample line (footprint, Metal, wired, pools, held queues); 0 or a non-number means 10 (#196)";
+        "Seconds between memory samples (footprint, Metal, wired, pools, GPU queues); 0 or non-numeric means 10 (#196)";
     METAL_TEXTURE_BUDGET_MB: String = "off", Gpu, Experimental, Value,
         "Metal texture LRU budget in MiB. auto uses up to 3072 MiB. Unset or 0 disables it (#745 M1.2, until 2026-12-16)";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
