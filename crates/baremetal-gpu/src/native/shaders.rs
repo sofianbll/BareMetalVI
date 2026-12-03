@@ -407,6 +407,46 @@ pub struct PrewarmComputeShader {
     pub shader: HostShader,
 }
 
+/// Prepare the initial group, then let the Metal compiler queue finish without the title lock.
+#[cfg(target_os = "macos")]
+pub fn prepare_compute_split(
+    shaders: Vec<PrewarmComputeShader>,
+    priority: usize,
+    budget: std::time::Duration,
+    done: &std::sync::atomic::AtomicUsize,
+) -> super::PreparedCompute {
+    use baremetal_metal::{archive_counts, disk};
+    let started = std::time::Instant::now();
+    let inputs = shaders
+        .into_iter()
+        .filter_map(|entry| {
+            let shader = entry.shader;
+            unsupported(&shader, true).is_none().then_some(())?;
+            threads_of(&shader.dxil)?;
+            let layout = Binding::of(&shader).layout();
+            Some((shader.dxil, layout))
+        })
+        .collect();
+    let (conv_h0, conv_m0) = disk::counts();
+    let (arch_h0, arch_m0) = archive_counts();
+    let Some(Some(warmup)) =
+        super::glue::with_title(|t| t.host.backend.split_compute_prewarm(inputs, priority))
+    else {
+        return super::PreparedCompute::default();
+    };
+    let (made, failed) = warmup.run(budget.saturating_sub(started.elapsed()), done);
+    let (conv_h1, conv_m1) = disk::counts();
+    let (arch_h1, arch_m1) = archive_counts();
+    super::PreparedCompute {
+        made,
+        failed,
+        conversions_hit: conv_h1.saturating_sub(conv_h0),
+        conversions_miss: conv_m1.saturating_sub(conv_m0),
+        archive_hit: arch_h1.saturating_sub(arch_h0),
+        archive_miss: arch_m1.saturating_sub(arch_m0),
+    }
+}
+
 /// The pipelines made, by the content of their DXIL (and, for graphics, their state).
 pub struct Libraries<B: GraphicsBackend> {
     compute: HashMap<[u8; 32], Pipe<B>>,

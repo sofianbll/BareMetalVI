@@ -32,6 +32,7 @@ fn reads_keep_their_rule() {
         (baremetal_core::switches::PREWARM_FIRST, |v| {
             v.is_none_or(|v| v != "0")
         }),
+        (baremetal_core::switches::PREWARM_SPLIT, |v| v == Some(OsStr::new("1"))),
         (baremetal_core::switches::STATS_HUD, |v| number(v, false)),
         (baremetal_core::switches::TRACE_PASSES_KEY, |v| {
             number(v, false)

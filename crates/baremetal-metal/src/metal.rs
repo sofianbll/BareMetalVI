@@ -2,6 +2,7 @@
 //! Shader Converter, dispatch with a top-level argument buffer at slot 2 over zero-copy memory.
 
 use crate::backend::{ComputeBackend, RootLayout, Submission};
+use crate::compute_warmup::{ComputeWarmup, Poll, Split};
 use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
 use objc2::rc::Retained;
@@ -31,6 +32,7 @@ pub struct Metal {
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
     /// by their DXIL and layout.
     compiling: Compiling<Result<ComputeState, String>>,
+    split_compute: std::cell::OnceCell<Split>,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
     pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
@@ -163,7 +165,7 @@ fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
 /// docs/native-host.md.
 const PASSES_PER_BUFFER: usize = 0;
 
-type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+pub(crate) type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
     std::cell::RefCell<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
@@ -656,6 +658,7 @@ impl Metal {
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
+            split_compute: Default::default(),
             compiling_render: Default::default(),
             trace_fails: {
                 since_start();
@@ -710,6 +713,23 @@ impl Metal {
     /// What makes compute pipeline states: all of it may go to another thread.
     pub(crate) fn compiler(&self) -> Result<Compiler, String> {
         Ok(Compiler { dev: self.dev.clone(), msc: self.msc.clone()?, archive: self.archive().cloned() })
+    }
+
+    /// Registers the compiler's tickets before the title starts; the returned work may
+    /// run without the host or its lock.
+    pub fn split_compute_prewarm(
+        &self,
+        shaders: Vec<(Vec<u8>, Option<RootLayout>)>,
+        priority_limit: usize,
+    ) -> Option<ComputeWarmup> {
+        let (split, warmup) = Split::new(self.compiler().ok()?, shaders, priority_limit);
+        self.split_compute.set(split).ok()?;
+        Some(warmup)
+    }
+
+    #[cfg(test)]
+    fn split_compute_late(&self) -> usize {
+        self.split_compute.get().map_or(0, Split::late)
     }
 
     /// The pipeline archive, if the cache is on.
@@ -801,18 +821,25 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
-/// Pipelines waiting for a `pipeline-compile` thread. The one asked for last goes first: it is
-/// the one a frame may be waiting for, behind those earlier frames put off.
-static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// Demand stays LIFO: the last frame to ask may be waiting. Prewarm keeps its observed bind order.
+#[derive(Default)]
+struct JobQueue {
+    demand: Vec<Job>,
+    priority: std::collections::VecDeque<Job>,
+    background: std::collections::VecDeque<Job>,
+}
+
+static JOBS: std::sync::LazyLock<(std::sync::Mutex<JobQueue>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
 /// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
 /// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
 /// per core at the default priority took every core from the title's threads while a cold world
 /// came into view, and the frame stopped until the backlog was gone (#605).
-fn compile_later(job: Job) {
+fn compile_workers() {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -822,7 +849,7 @@ fn compile_later(job: Job) {
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
-                        match jobs.pop() {
+                        match jobs.demand.pop().or_else(|| jobs.priority.pop_front()).or_else(|| jobs.background.pop_front()) {
                             Some(job) => break job,
                             None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -833,8 +860,29 @@ fn compile_later(job: Job) {
             });
         }
     });
-    JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+}
+
+fn compile_later(job: Job) {
+    compile_workers();
+    JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).demand.push(job);
     JOBS.1.notify_one();
+}
+
+pub(crate) fn compile_background(jobs: impl IntoIterator<Item = Job>, blocking: bool) {
+    let mut jobs = jobs.into_iter().peekable();
+    if jobs.peek().is_some() {
+        compile_workers();
+    }
+    let mut queue = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if blocking {
+        queue.priority.extend(jobs);
+    } else {
+        let priority = std::mem::take(&mut queue.priority);
+        queue.background.extend(priority);
+        queue.background.extend(jobs);
+    }
+    drop(queue);
+    JOBS.1.notify_all();
 }
 
 /// Completion notification for a new render compile. Its result stays in the Metal cache.
@@ -969,10 +1017,11 @@ fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
     assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
 }
 
-fn compile_key(dxil: &[u8], layout: Option<&RootLayout>) -> [u8; 32] {
+pub(crate) fn compile_key(dxil: &[u8], layout: Option<&RootLayout>) -> [u8; 32] {
     *blake3::Hasher::new().update(dxil).update(format!("{layout:?}").as_bytes()).finalize().as_bytes()
 }
 
+#[derive(Clone)]
 pub(crate) struct Compiler {
     pub(crate) dev: Dev,
     pub(crate) msc: std::sync::Arc<Msc>,
@@ -994,7 +1043,7 @@ fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
 
 impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
-    fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
+    pub(crate) fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
         let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {
@@ -1287,11 +1336,26 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, false, || {
+        let key = compile_key(dxil, layout);
+        let split = self.split_compute.get();
+        if let Some(split) = split {
+            match split.poll(key) {
+                Poll::Ready(state) => return Ok(Some(Pipeline(state, self.static_samplers(layout)?))),
+                Poll::InFlight => return Ok(None),
+                Poll::Demand => {}
+            }
+        }
+        let made = within(&self.compiling, key, wait, false, || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?))).transpose()
+        made.map(|state| {
+            let pipeline = Pipeline(state?, self.static_samplers(layout)?);
+            if let Some(split) = split {
+                split.note_late();
+            }
+            Ok(pipeline)
+        }).transpose()
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {
@@ -1715,6 +1779,26 @@ mod tests {
         let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
         assert!(m.create_compute_pipeline_within(other, None, std::time::Duration::MAX).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
+    }
+
+    #[test]
+    fn split_prewarm_reuses_a_ready_pipeline_and_creates_unlisted_work_on_demand() {
+        let Some(m) = backend() else { return };
+        use std::time::Duration;
+        let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
+        m.split_compute_prewarm(vec![(AFFINE.to_vec(), None)], 1).unwrap()
+            .run(Duration::from_secs(30), &std::sync::atomic::AtomicUsize::new(0));
+        assert!(m.create_compute_pipeline_within(AFFINE, None, Duration::ZERO).unwrap().is_some());
+        assert_eq!(m.split_compute_late(), 0);
+        assert!(m.create_compute_pipeline_within(other, None, Duration::MAX).unwrap().is_some());
+        assert_eq!(m.split_compute_late(), 1);
+    }
+
+    #[test]
+    fn a_backend_without_split_prewarm_keeps_the_ordinary_compute_path() {
+        let Some(m) = backend() else { return };
+        assert!(m.create_compute_pipeline_within(AFFINE, None, std::time::Duration::MAX).unwrap().is_some());
+        assert_eq!(m.split_compute_late(), 0);
     }
 
     /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new

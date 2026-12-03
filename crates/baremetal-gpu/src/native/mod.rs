@@ -94,6 +94,8 @@ pub use glue::{
     PreparedCompute, create_layer, frame_stats, frames_presented, last_frame, pass_key,
     pool_observer, pools, prepare_compute, set_event_hook, set_layer, shader_stats,
 };
+#[cfg(target_os = "macos")]
+pub use shaders::prepare_compute_split;
 
 /// Whether small reads of pool-backed title memory skip the kernel call
 /// (`BAREMETAL_PLAIN_READS`, off by default; [`memory::PoolTable::read_plain`]).
