@@ -20,7 +20,8 @@ fn constants_keep_existing_padding_and_append_in_parameter_order() {
             },
         ],
         vec![],
-    ]);
+    ])
+    .expect("inline constant preparation should succeed");
 
     let [draw, unchanged] = first.as_slice() else {
         panic!("expected two draws in the first list");
@@ -56,11 +57,17 @@ fn lists_keep_input_order_when_the_second_finishes_packing_first() {
             packed.send(()).unwrap();
             args
         },
-    );
+    )
+    .expect("inline constant preparation should succeed");
 
     let ([first], [second]) = (first.as_slice(), second.as_slice()) else {
         panic!("expected one draw in each list");
     };
     assert_eq!(first.0.as_slice(), &[1, 2, 3, 4]);
     assert_eq!(second.0.as_slice(), &[5, 6, 7, 8]);
+}
+
+#[test]
+fn a_panicking_worker_discards_the_candidate_without_panicking_the_caller() {
+    assert!(prepare_in_order(|| panic!("synthetic worker failure"), Vec::new).is_none());
 }
