@@ -127,6 +127,14 @@ impl Switch {
         value
     }
 
+    /// Read and parse this switch, reporting the consumer's selection instead of its raw input.
+    pub fn read_value<T>(&self, parse: impl FnOnce(Option<&str>) -> (T, ValueEvidence)) -> T {
+        let value = std::env::var(self.name).ok();
+        let (parsed, evidence) = parse(value.as_deref());
+        self.report_value(&evidence);
+        parsed
+    }
+
     /// Report a typed selection already made by the consumer, without reading the environment.
     /// Can be used to defer reporting a startup decision until the runtime inventory is enabled.
     pub fn report_value(&self, evidence: &ValueEvidence) {
