@@ -511,6 +511,36 @@ impl Observer for PoolFeed {
 mod tests {
     use super::absent_title_dlls;
 
+    /// The start-up sequence must switch the compact placed-view index on: the option is read once,
+    /// so a `connect_gpu` without the init call would leave it silently off. Runs in a child process
+    /// because the choice is process-wide and read from the environment.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn connect_gpu_enables_the_compact_placed_view_index() {
+        let switch = baremetal_core::switches::GPU_COMPACT_PLACED_INDEX.name;
+        if std::env::var("TEST_CONNECT_GPU").is_ok() {
+            super::connect_gpu();
+            assert_eq!(baremetal_gpu::descriptor::full_placed_keys_avoided(), Some(0));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_run::tests::connect_gpu_enables_the_compact_placed_view_index",
+                "--test-threads=1",
+            ])
+            .env("TEST_CONNECT_GPU", "1")
+            .env(switch, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn absent_title_dlls_are_named_once_and_runtime_dlls_never() {
         let stubbed_from = [

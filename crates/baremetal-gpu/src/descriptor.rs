@@ -610,7 +610,7 @@ pub fn init_placed_view_index() {
 
 /// Full reverse-index keys omitted, sampled only by the memory trace.
 #[cfg(target_os = "macos")]
-pub(crate) fn full_placed_keys_avoided() -> Option<usize> {
+pub fn full_placed_keys_avoided() -> Option<usize> {
     if COMPACT_PLACED_ENABLED.get() != Some(&true) {
         return None;
     }
