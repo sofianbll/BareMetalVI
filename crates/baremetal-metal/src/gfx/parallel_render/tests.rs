@@ -48,6 +48,7 @@ fn check_parallel_children(clear: Option<[f64; 4]>, untouched: [u8; 4]) {
             None,
             &mut vec![],
             None,
+            None,
         )
         .unwrap();
     finish(&serial_cb);

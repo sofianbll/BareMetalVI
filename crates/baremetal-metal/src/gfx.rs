@@ -9,6 +9,7 @@ use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, S
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
+use baremetal_core::switches::debug_plafond::{Mode as Plafond, active as active_plafond};
 
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
@@ -16,6 +17,9 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
+mod debug_plafond;
+#[cfg(test)]
+mod debug_plafond_tests;
 mod parallel_render;
 mod parallel_submit;
 mod ready_packet;
@@ -183,11 +187,7 @@ type Ordering<'a> = Option<&'a Order<'a>>;
 fn isolates_clear_blit_wave(pass: &Pass<'_, Metal>) -> bool {
     match pass {
         Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
-        Pass::Render(rp) => rp.draws.is_empty()
-            && (rp.color.iter().any(|target| target.clear.is_some())
-                || rp.depth.as_ref().is_some_and(|target| {
-                    target.clear.is_some() || target.clear_stencil.is_some()
-                })),
+        Pass::Render(rp) => rp.draws.is_empty() && debug_plafond::has_render_clear(rp),
         Pass::Compute(_) | Pass::Ambient(_) | Pass::Upscale(_) => false,
     }
 }
@@ -2675,11 +2675,11 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        self.submit_passes_with_proof(queue, work, parallel)
+        self.submit_passes_with_proof(queue, work, parallel, active_plafond())
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        self.submit_passes_with_proof(queue, work, None)
+        self.submit_passes_with_proof(queue, work, None, active_plafond())
     }
 }
 
@@ -2689,6 +2689,7 @@ impl Metal {
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         parallel: Option<ParallelRenderProof>,
+        plafond: Option<Plafond>,
     ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
@@ -2714,6 +2715,11 @@ impl Metal {
         } else {
             None
         };
+        let gpu = plafond == Some(Plafond::Gpu);
+        let drop_draws = plafond == Some(Plafond::Encodage);
+        let drop_dispatches = plafond == Some(Plafond::Dispatch);
+        let shadow_needed = gpu && work.passes.iter().any(|p| !matches!(p, Pass::Blit(_) | Pass::Upscale(_)));
+        let mut shadow = self.plafond_shadow(shadow_needed).map_err(SubmitFailure::uncommitted)?;
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
@@ -2758,6 +2764,9 @@ impl Metal {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
+        // Fences on a buffer that will never run must not be waited on by the real blits.
+        let shadow_order = (shadow_needed && set_on_queue).then(|| Order::new(&self.dev, fence_on_barrier));
+        let encode_order = if gpu { shadow_order.as_ref() } else { order };
         let isolate_clear_blit = set_on_queue && fence_on_barrier
             && baremetal_core::switch_on!(baremetal_core::switches::FENCE_CLEAR_BLIT_WAVES);
         // A pass that cannot be encoded must not take the submission's fence signals and
@@ -2796,13 +2805,13 @@ impl Metal {
         // later pieces still run and nothing is paid twice.
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
-        *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
-            (Some(t), None) => t.samples(&self.dev, work.passes.len()),
-            (Some(t), Some(_)) => {
+        *self.samples.borrow_mut() = match (&self.pass_timing, &pieces, gpu) {
+            (Some(t), None, false) => t.samples(&self.dev, work.passes.len()),
+            (Some(t), _, _) => {
                 t.unsampled();
                 None
             }
-            (None, _) => None,
+            (None, _, _) => None,
         };
         let mut first = 0;
         let mut wave_has_render = false;
@@ -2810,7 +2819,7 @@ impl Metal {
             && order.is_none_or(|o| o.single.is_some());
         let mut first_unfolded_pass = 0;
         // BAREMETAL_SIDE_QUEUE (#745 C5.1): not for a submission in pieces or a timed one.
-        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        let side_on = !gpu && !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
         // The second queue's `done` value the command buffer must wait for at the next barrier.
         let mut side_wait: Option<u64> = None;
         let mut side_moved = false;
@@ -2832,7 +2841,7 @@ impl Metal {
             {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
             }
-            if let Some(o) = order
+            if let Some(o) = encode_order
                 && barrier_before
             {
                 o.barrier();
@@ -2845,33 +2854,38 @@ impl Metal {
                 Some(Pass::Render(rp)) => !rp.barrier_before && !wave_has_render,
                 _ => false,
             };
+            let encode_cb = shadow.as_ref().map_or(&*cb, |(cb, _)| &**cb);
             let encoded = match pass {
                 Pass::Compute(dispatches)
                     if side_on && next_in_wave() && self.side_program(dispatches) =>
                 {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
-                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue, plafond) {
                         Some((value, encoded)) => {
                             side_wait = Some(value);
                             side_moved = true;
                             encoded
                         }
-                        None => self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps),
+                        None => self.encode_compute(encode_cb, dispatches, set_on_queue, encode_order, &mut attached_heaps, plafond),
                     }
                 }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
-                    self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                    self.encode_compute(encode_cb, dispatches, set_on_queue, encode_order, &mut attached_heaps, plafond)
                 }
                 Pass::Upscale(pass) => {
-                    self.encode_upscale(&cb, pass, order);
+                    if gpu || drop_dispatches {
+                        debug_plafond::skip_upscale(pass);
+                    } else {
+                        self.encode_upscale(&cb, pass, order);
+                    }
                     Ok(())
                 }
                 Pass::Ambient(pass) => {
-                    if let Err(error) = self.encode_ambient(&cb, pass, order) {
+                    if let Err(error) = self.encode_ambient(encode_cb, pass, encode_order, drop_dispatches) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
                     }
-                    if let Some(order) = order {
+                    if let Some(order) = encode_order {
                         order.barrier();
                     }
                     Ok(())
@@ -2879,9 +2893,9 @@ impl Metal {
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                     let mut children_encoded = false;
-                    if let Some(proof) = parallel {
+                    if !drop_draws && let Some(proof) = parallel {
                         frame_time::count(Metric::ParallelRenderCandidate, 1);
-                        match parallel_submit::encode_isolated(self, &cb, work, proof) {
+                        match parallel_submit::encode_isolated(self, encode_cb, work, proof) {
                             Ok(encoded) => children_encoded = encoded,
                             Err(error) => {
                                 // The isolated parent may have recorded load/store. Abandon the
@@ -2899,12 +2913,12 @@ impl Metal {
                     } else if fold_clears
                         && rp.draws.is_empty()
                         && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
-                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                        && self.encode_render(encode_cb, draw, set_on_queue, encode_order, &mut attached_heaps, Some(&loads), plafond).is_ok()
                     {
                         first_unfolded_pass = n + offset + 1;
                         Ok(())
                     } else {
-                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                        self.encode_render(encode_cb, rp, set_on_queue, encode_order, &mut attached_heaps, None, plafond)
                     }
                 }
                 Pass::Blit(ops) => {
@@ -2914,13 +2928,13 @@ impl Metal {
                 Pass::ClearColorRects { target, color, rects } => {
                     // Include the scratch render and copies here, without timing them twice.
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
-                    self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
+                    self.encode_color_clear_rects(encode_cb, target, *color, rects, set_on_queue, encode_order, &mut attached_heaps)
                 }
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if isolated && let Some(order) = order {
+            if isolated && let Some(order) = encode_order {
                 order.barrier();
                 wave_has_render = false;
             }
@@ -2966,11 +2980,19 @@ impl Metal {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
+                drop(shadow.take());
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
-                cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
+                cb = match self.plafond_shadow(shadow_needed).and_then(|next_shadow| {
+                    let next = self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece)))?;
+                    shadow = next_shadow;
+                    Ok(next)
+                }) {
                     Ok(cb) => {
                         if let Some(o) = order {
+                            o.reset_piece();
+                        }
+                        if let Some(o) = &shadow_order {
                             o.reset_piece();
                         }
                         wave_has_render = false;
@@ -3020,6 +3042,7 @@ impl Metal {
                 }
             }
         }
+        drop(shadow);
         // A pass still on the second queue ends with the submission: before its fills and signals.
         if let Some(value) = side_wait.take()
             && let Some(done) = self.side_done(queue)
@@ -3080,7 +3103,7 @@ impl Metal {
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
-        let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
+        let indirect_dispatches: Vec<(String, usize)> = match indirect_trace().filter(|_| !gpu && !drop_dispatches) {
             Some(filter) => {
                 let names = self.pipe_names.borrow();
                 work.passes
@@ -4196,6 +4219,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         dispatches: &[crate::backend::Dispatch<'_, Metal>],
         set_on_queue: bool,
+        plafond: Option<Plafond>,
     ) -> Option<(u64, Result<(), String>)> {
         let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let mut sides = self.sides.borrow_mut();
@@ -4222,7 +4246,7 @@ impl Metal {
         cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
         scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
         let mut heaps = Vec::new();
-        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps);
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps, plafond);
         // Raised even when the pass was refused: `go` is already encoded on the first queue.
         scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
         side.raised.set(value);
@@ -5400,14 +5424,17 @@ impl Metal {
         needed
     }
 
-    pub(crate) fn encode_compute(
+    fn encode_compute(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         dispatches: &[crate::backend::Dispatch<'_, Metal>],
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        plafond: Option<Plafond>,
     ) -> Result<(), String> {
+        let drop_dispatches = plafond == Some(Plafond::Dispatch);
+        let gpu = plafond == Some(Plafond::Gpu);
         static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5458,7 +5485,7 @@ impl Metal {
         );
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one buffer.
-        let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
+        let records = if drop_dispatches { 0 } else { active.iter().filter(|(d, _)| d.indirect.is_some()).count() };
         let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         let mut gates = 0usize;
         let mut wave_end = 0usize;
@@ -5516,11 +5543,12 @@ impl Metal {
                     _ => None,
                 }
             };
-            if let (true, Some((g, at))) = (self.trace_fails, &gated) {
+            // The committed buffer does not keep the shadow's gate buffer alive.
+            if let (true, Some((g, at))) = (self.trace_fails && !gpu, &gated) {
                 let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
                 self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
             }
-            if self.gate_stats.is_some() {
+            if !gpu && !drop_dispatches && self.gate_stats.is_some() {
                 self.cb_pipes.borrow_mut().push((pso_key as u32, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
             }
             if bound_pso != Some(pso_key) {
@@ -5539,18 +5567,20 @@ impl Metal {
                     MTLResourceUsage::Read | MTLResourceUsage::Write,
                 );
             }
-            match &gated {
-                // SAFETY: the gate wrote three words there.
-                Some((g, at)) => unsafe {
-                    e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
-                        g,
-                        *at,
-                        size(d.threads_per_group),
-                    )
-                },
-                None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
+            if !drop_dispatches {
+                match &gated {
+                    // SAFETY: the gate wrote three words there.
+                    Some((g, at)) => unsafe {
+                        e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                            g,
+                            *at,
+                            size(d.threads_per_group),
+                        )
+                    },
+                    None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
+                }
+                frame_time::count(Metric::Dispatches, 1);
             }
-            frame_time::count(Metric::Dispatches, 1);
         }
         if let Some(o) = order {
             o.update_compute(&e);
@@ -5646,6 +5676,7 @@ impl Metal {
             order,
             attached_heaps,
             None,
+            None,
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5667,6 +5698,7 @@ impl Metal {
         self.encode_blit(cb, &copies, order)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_render(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -5675,7 +5707,17 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
         folded: Option<&clear_fold::ClearLoads>,
+        plafond: Option<Plafond>,
     ) -> Result<(), String> {
+        let drop_draws = plafond == Some(Plafond::Encodage);
+        let drop_dispatches = plafond == Some(Plafond::Dispatch);
+        if drop_draws && folded.is_none() && !debug_plafond::has_render_clear(rp) {
+            return Ok(());
+        }
+        // Every indirect draw uses a compute gate. Do not bind or read the unwritten output
+        // when the gates are off; the remaining draws don't need any gate allocation.
+        let draw_list = if drop_draws { &[][..] } else { rp.draws.as_slice() };
+        let draws = || draw_list.iter().enumerate().filter(|(_, d)| !drop_dispatches || d.indirect.is_none());
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
         // the area all of them cover, and so does the pass, constrained to that intersection.
@@ -5703,9 +5745,8 @@ impl Metal {
         let targetless = rp.color.is_empty() && rp.depth.is_none();
         if targetless {
             const LARGEST: f32 = 16384.0;
-            let extent = rp
-                .draws
-                .iter()
+            let extent = draws()
+                .map(|(_, d)| d)
                 .filter(|d| d.pipeline.targetless)
                 .filter_map(|d| d.state.viewport)
                 .filter(|v| v.width > 0.0 && v.height > 0.0 && v.x >= 0.0 && v.y >= 0.0)
@@ -5768,7 +5809,8 @@ impl Metal {
         // One buffer holds them all (`encode_gates`): `gates[k]` is where draw `k`'s words are.
         let mut gates: Vec<Option<usize>> = Vec::new();
         let mut records = Vec::new();
-        for d in &rp.draws {
+        let gate_draws = if drop_dispatches { &[][..] } else { draw_list };
+        for d in gate_draws {
             let words = match d.call {
                 DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
                 DrawCall::Arrays { .. } | DrawCall::Rects => 4,
@@ -5796,7 +5838,7 @@ impl Metal {
                 o.wait_compute(&c);
             }
             let g = self.encode_gates(&c, &records, set_on_queue)?;
-            if self.trace_fails {
+            if self.trace_fails && plafond != Some(Plafond::Gpu) {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
@@ -5861,9 +5903,9 @@ impl Metal {
             }
         }
         if let Some(s) = self.samples.borrow_mut().as_mut() {
-            let ids = crate::pass_timing::tally(rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
+            let ids = crate::pass_timing::tally(draws().map(|(_, d)| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.render(&desc, crate::pass_timing::key("render", "draws", rp.draws.len(), &pipes));
+            s.render(&desc, crate::pass_timing::key("render", "draws", draws().count(), &pipes));
         }
         let e = Encoding(cb.renderCommandEncoderWithDescriptor(&desc).ok_or_else(|| {
             // Metal refuses an encoder whose attachments disagree (size, sample count, format
@@ -5910,9 +5952,7 @@ impl Metal {
             Some(first_bit)
         };
         self.use_heaps_encoder(
-            rp.draws
-                .iter()
-                .filter_map(|d| active_draw(d).map(|fb| (&d.heaps, d.heap_access, fb))),
+            draws().filter_map(|(_, d)| active_draw(d).map(|fb| (&d.heaps, d.heap_access, fb))),
             true,
             |slice, usage, stage_bits| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
@@ -5924,7 +5964,7 @@ impl Metal {
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
-        for (k, d) in rp.draws.iter().enumerate() {
+        for (k, d) in draws() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
@@ -6267,14 +6307,14 @@ impl Metal {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
             let names = self.pipe_names.borrow();
             let mut seen: Vec<(usize, usize)> = Vec::new();
-            for d in &rp.draws {
+            for (_, d) in draws() {
                 let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
                 match seen.iter_mut().find(|(p, _)| *p == k) {
                     Some((_, n)) => *n += 1,
                     None => seen.push((k, 1)),
                 }
             }
-            let mut l = format!("render: {} draws", rp.draws.len());
+            let mut l = format!("render: {} draws", draws().count());
             for (k, n) in seen {
                 match names.get(&k) {
                     Some(name) => l.push_str(&format!("; {name} x{n}")),
@@ -6772,7 +6812,7 @@ mod render_target_tests {
 
     /// One green triangle over the whole viewport. With `depth_target` it is made for a
     /// `Depth32Float` attachment, and `compare` gives it a depth state of that comparison.
-    fn green_pipeline(metal: &Metal, depth_target: bool, compare: Option<MTLCompareFunction>) -> RenderPipeline {
+    pub(super) fn green_pipeline(metal: &Metal, depth_target: bool, compare: Option<MTLCompareFunction>) -> RenderPipeline {
         let library = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(r#"
             #include <metal_stdlib>
             using namespace metal;
@@ -6811,7 +6851,7 @@ mod render_target_tests {
         }
     }
 
-    fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
+    pub(super) fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
         RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
