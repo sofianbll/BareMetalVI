@@ -2,6 +2,7 @@
 
 use super::{
     RENDER_PARALLEL, RENDER_PARALLEL_CHILDREN, RENDER_PARALLEL_DOMAINS,
+    RENDER_PARALLEL_DYNAMIC_BATCH, RENDER_PARALLEL_DYNAMIC_BATCH_MIN,
     RENDER_PARALLEL_DYNAMIC_TABLES, RENDER_PARALLEL_INDIRECT_RUN, RENDER_PARALLEL_PREP,
     RENDER_PARALLEL_WORKER, ValueEvidence,
 };
@@ -21,6 +22,8 @@ pub struct Config {
     pub prep: Mode,
     pub domains: Mode,
     pub dynamic_tables: Mode,
+    pub dynamic_batch: Mode,
+    pub dynamic_batch_min: usize,
     pub indirect_run: Mode,
 }
 
@@ -35,6 +38,8 @@ pub fn config() -> &'static Config {
             prep: RENDER_PARALLEL_PREP.read_value(|raw| parse(raw, check_cap)),
             domains: RENDER_PARALLEL_DOMAINS.read_value(|raw| parse(raw, check_cap)),
             dynamic_tables: RENDER_PARALLEL_DYNAMIC_TABLES.read_value(|raw| parse(raw, master)),
+            dynamic_batch: RENDER_PARALLEL_DYNAMIC_BATCH.read_value(|raw| parse(raw, master)),
+            dynamic_batch_min: RENDER_PARALLEL_DYNAMIC_BATCH_MIN.read_value(parse_batch_min),
             indirect_run: RENDER_PARALLEL_INDIRECT_RUN.read_value(|raw| parse(raw, master)),
         }
     })
@@ -62,6 +67,19 @@ fn parse(raw: Option<&str>, cap: Mode) -> (Mode, ValueEvidence) {
     (effective, evidence)
 }
 
+fn parse_batch_min(raw: Option<&str>) -> (usize, ValueEvidence) {
+    const DEFAULT: usize = 128;
+    match raw {
+        None => (DEFAULT, ValueEvidence::Default(DEFAULT.to_string())),
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if (16..=4096).contains(&value) => {
+                (value, ValueEvidence::Accepted(value.to_string()))
+            }
+            _ => (DEFAULT, ValueEvidence::Fallback(DEFAULT.to_string())),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +96,12 @@ mod tests {
         assert_eq!(parse(Some("1"), Mode::Check).0, Mode::Check);
         assert_eq!(parse(Some("check"), Mode::On).0, Mode::Check);
         assert_eq!(parse(Some("1"), Mode::On).0, Mode::On);
+    }
+
+    #[test]
+    fn batch_size_uses_the_configured_bound_or_the_default() {
+        assert_eq!(parse_batch_min(None).0, 128);
+        assert_eq!(parse_batch_min(Some("16")).0, 16);
+        assert_eq!(parse_batch_min(Some("4097")).0, 128);
     }
 }

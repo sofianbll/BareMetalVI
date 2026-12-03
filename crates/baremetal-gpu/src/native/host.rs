@@ -20,6 +20,7 @@ use baremetal_backend::backend::{
     Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
+mod dynamic_prepare;
 
 /// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
 #[derive(Clone, Debug)]
@@ -234,7 +235,7 @@ type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
 
 /// What a table scan found a record to be before mirroring it, decoded under one lock of the
 /// view table for the whole table ([`NativeHost::classify`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quick {
     /// A kind only the general path writes (images, samplers, null and typed buffer views).
     General,
@@ -2978,7 +2979,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                Self::classify(views.get(record), &resources)
+                dynamic_prepare::classify(views.get(record), &resources)
             };
             if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
                 return done;
@@ -3053,47 +3054,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.dense_entries && self.fast_buffers && heap.kind == HeapKind::Resource
     }
 
-    /// What a record is, from its view (`Err`: none) and the registered resources, with the
-    /// address and stride words the heap's tables take where they follow from those alone
-    /// (as [`Self::address_words`] and [`Self::stride_word`] give them). It writes nothing,
-    /// takes no lock and reads no title object, so a table's records are classified together
-    /// under one lock of the view table.
-    fn classify(
-        view: Result<&crate::descriptor::View, crate::descriptor::RecordError>,
-        resources: &HashMap<usize, Res<Rc<B::Texture>>>,
-    ) -> Quick {
-        let view = match view {
-            Ok(view) => view,
-            Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 8], 0)) },
-        };
-        match decode(view, resources) {
-            // Its address words may be a texture's, read from the title's object: left to
-            // `mirror_quick`, outside the lock.
-            None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
-            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(view, resources).is_none() => {
-                let words = Some((super::descriptors::buffer_words(view, resources).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]), super::descriptors::stride_word(view, resources)));
-                use crate::descriptor::View;
-                // As `stamp_of`: a view of a buffer object follows that object's version.
-                let key = match view {
-                    View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
-                    _ => None,
-                };
-                Quick::Buffer { addr, size, key, constant: matches!(view, View::Constant(..)), words }
-            }
-            Some(_) => Quick::General,
-        }
-    }
-
     /// Shared with the ordered path. Stamps, pending attempts, and view records use the
     /// same comparison and classification in both modes.
     fn classify_changes(
         &self,
         heap: &NativeHeap<B>,
-        indices: impl IntoIterator<Item = usize>,
+        indices: impl ExactSizeIterator<Item = usize>,
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         record_of: impl Fn(usize) -> [u8; 12],
     ) {
+        #[cfg(target_os = "macos")]
+        let mode = baremetal_core::switches::render_parallel::config().dynamic_tables;
+        #[cfg(target_os = "macos")]
+        let mut batch = dynamic_prepare::Batch::enabled(indices.len());
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let resources = self.resources.borrow();
@@ -3113,8 +3087,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     != Some(&(record, dependencies.memory, dependencies.resources))
             {
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
-                quick.push((index, record, Self::classify(views.get(record), &resources)));
+                #[cfg(target_os = "macos")]
+                if let Some(batch) = &mut batch {
+                    batch.push(index, record, views);
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(candidate) = dynamic_prepare::check_recipe(
+                    mode, views, record, || dynamic_prepare::classify(views.get(record), &resources),
+                ) {
+                    quick.push((index, record, candidate));
+                    continue;
+                }
+                quick.push((index, record, dynamic_prepare::classify(views.get(record), &resources)));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(batch) = batch {
+            drop(views);
+            batch.finish(&resources, quick);
         }
     }
 
@@ -5205,10 +5196,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         else {
             return Vec::new();
         };
+        let size = indirect_size(cmd);
+        #[cfg(target_os = "macos")]
+        let candidate = dynamic_prepare::indirect_candidate(self, p, *first, *stride, *n, size);
         (1..*n)
             .map(|i| {
                 let mut q = p.clone();
-                q.indirect = Some(self.resolve_or_alias(first + u64::from(i) * u64::from(*stride), indirect_size(cmd))?);
+                let address = first + u64::from(i) * u64::from(*stride);
+                #[cfg(target_os = "macos")]
+                let resolved = match &candidate {
+                    Some(candidate) => candidate.resolve(self, i, address, size),
+                    None => self.resolve_or_alias(address, size),
+                };
+                #[cfg(not(target_os = "macos"))]
+                let resolved = self.resolve_or_alias(address, size);
+                q.indirect = Some(resolved?);
                 if let (Some((b, at, _)), Some((_, index))) = (&p.count, count) {
                     q.count = Some((b.clone(), *at, index + i));
                 }

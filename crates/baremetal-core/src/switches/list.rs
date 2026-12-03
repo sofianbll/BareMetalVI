@@ -359,6 +359,10 @@ super::switches! {
         "check compares draw plans; 1 encodes eligible render spans in parallel (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
     RENDER_PARALLEL_DOMAINS: Enum = "off", Gpu, Experimental, Value,
         "check observes which submissions need a copy-back acknowledgment (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_DYNAMIC_BATCH: Enum = "off", Gpu, Experimental, Value,
+        "check compares descriptor batches; 1 classifies frozen entries on two threads (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_DYNAMIC_BATCH_MIN: Int = "128", Gpu, Experimental, Value,
+        "Minimum dirty entries for a parallel batch (16-4096; #23, expires 2026-12-17)", requires RENDER_PARALLEL_DYNAMIC_BATCH;
     RENDER_PARALLEL_DYNAMIC_TABLES: Enum = "off", Gpu, Experimental, Value,
         "check compares descriptor recipes; 1 reuses exact-record hits (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
     RENDER_PARALLEL_INDIRECT_RUN: Enum = "off", Gpu, Experimental, Value,

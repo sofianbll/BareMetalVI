@@ -72,6 +72,12 @@ pub mod offline;
 #[cfg(target_os = "macos")]
 mod pipeline_trace;
 #[cfg(target_os = "macos")]
+mod dynamic_batch;
+#[cfg(target_os = "macos")]
+pub(crate) mod dynamic_tables;
+#[cfg(target_os = "macos")]
+mod indirect_run;
+#[cfg(target_os = "macos")]
 mod render_checks;
 #[cfg(target_os = "macos")]
 mod render_prep;
