@@ -7,6 +7,8 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(target_os = "macos")]
+use crate::native::dynamic_tables::{PlainBuffer, PlainBuffers};
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -554,6 +556,8 @@ struct Views {
     free: Vec<u32>,
     #[cfg(target_os = "macos")]
     placed_index: Option<PlacedIndex>,
+    #[cfg(target_os = "macos")]
+    plain_buffers: PlainBuffers,
 }
 
 #[cfg(target_os = "macos")]
@@ -583,6 +587,8 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     #[cfg(target_os = "macos")]
     placed_index: None,
+    #[cfg(target_os = "macos")]
+    plain_buffers: PlainBuffers::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -683,6 +689,11 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
+    #[cfg(target_os = "macos")]
+    let dynamic_tables = {
+        use baremetal_core::switches::render_parallel::{Mode, config};
+        config().dynamic_tables != Mode::Off
+    };
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(target_os = "macos")]
     let mut compact_key = None;
@@ -736,19 +747,25 @@ pub(crate) fn record(handle: u64, view: View) {
     };
     let generation = views.list[i as usize].1;
     let words = [VIEW_TAG, i, generation];
+    #[cfg(target_os = "macos")]
+    let record = {
+        let mut record = [0u8; 12];
+        record[..4].copy_from_slice(&words[0].to_ne_bytes());
+        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
+        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        if dynamic_tables {
+            let Views { list, plain_buffers, .. } = &mut *views;
+            plain_buffers.remember(record, &list[i as usize].0);
+        }
+        record
+    };
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
-    {
-        let mut record = [0u8; 12];
-        record[..4].copy_from_slice(&words[0].to_ne_bytes());
-        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
-        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
-        crate::native::glue::mirror_created(handle, record, realize);
-    }
+    crate::native::glue::mirror_created(handle, record, realize);
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -860,6 +877,13 @@ thread_local! {
 }
 
 impl ViewRecords {
+    /// Recipe for the exact bytes read by the caller, including the record's generation.
+    /// Only object-free views are cached, so `forget` cannot retire their entries.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn plain_buffer(&self, record: [u8; 12]) -> Option<PlainBuffer> {
+        self.0.plain_buffers.get(record)
+    }
+
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
         let [tag, i, generation] = std::array::from_fn(|n| {
@@ -1320,6 +1344,84 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plain_buffers_follow_record_bytes_and_generation_until_evicted() {
+        use super::{View, forget, record, view_records};
+        use crate::native::dynamic_tables::CAPACITY;
+        use baremetal_core::switches::{RENDER_PARALLEL, RENDER_PARALLEL_DYNAMIC_TABLES};
+
+        const CHILD: &str = "TEST_PLAIN_BUFFER_RECORDS";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["off", "check", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "descriptor::tests::plain_buffers_follow_record_bytes_and_generation_until_evicted",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, mode)
+                    .env(RENDER_PARALLEL.name, "1")
+                    .env(RENDER_PARALLEL_DYNAMIC_TABLES.name, mode)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{mode}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let enabled = mode != "off";
+        let mut slot = [0u8; 32];
+        let bytes = |slot: &[u8; 32]| -> [u8; 12] { slot[..12].try_into().unwrap() };
+        let addr = |slot: &[u8; 32]| view_records().plain_buffer(bytes(slot)).map(|p| p.addr);
+
+        let resource = 0x7777_0000;
+        record(slot.as_mut_ptr() as u64, View::Shader(resource, None));
+        let old = slot;
+        assert_eq!(addr(&old), None);
+        forget(resource);
+
+        let a = View::Constant(0x1_0000_1000, 256);
+        record(slot.as_mut_ptr() as u64, a.clone());
+        assert_eq!(slot[4..8], old[4..8], "same interned index");
+        assert_ne!(slot[8..12], old[8..12], "new generation");
+        assert_eq!(addr(&old), None);
+        let mut copy = slot; // Raw copy without the descriptor API.
+        assert_eq!(addr(&copy), enabled.then_some(0x1_0000_1000));
+        let mut foreign = copy;
+        foreign[0] ^= 1;
+        assert_eq!(addr(&foreign), None);
+        assert_eq!(addr(&[0; 32]), None);
+        let mut alias = [0; 32];
+        record(alias.as_mut_ptr() as u64, a);
+        assert_eq!(bytes(&copy), bytes(&alias));
+
+        let b = View::Constant(0x1_0000_2000, 64);
+        record(slot.as_mut_ptr() as u64, b);
+        assert_eq!(addr(&copy), enabled.then_some(0x1_0000_1000), "copy keeps A");
+        copy.copy_from_slice(&slot);
+        assert_eq!(
+            addr(&copy),
+            enabled.then_some(0x1_0000_2000),
+            "rewritten copy now names B"
+        );
+        if enabled {
+            for i in 1..CAPACITY {
+                record(
+                    slot.as_mut_ptr() as u64,
+                    View::Constant(0x2_0000_0000 + 256 * i as u64, 256),
+                );
+            }
+            assert_eq!(addr(&alias), None, "A's cache place was reused");
+            assert!(view_records().get(bytes(&alias)).is_ok(), "A still decodes on a miss");
+            assert_eq!(addr(&copy), Some(0x1_0000_2000), "B's cache place was not reused");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn placed_test_process(test: &str, value: Option<&str>, phase: &str) -> String {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
