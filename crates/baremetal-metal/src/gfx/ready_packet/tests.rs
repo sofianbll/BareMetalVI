@@ -2,7 +2,9 @@ use super::{CopyCheck, OwnedCopyPacket, check_copies};
 use crate::backend::ComputeBackend;
 use crate::gfx::Texture;
 use crate::metal::Metal;
-use crate::resources::{BlitOp, Format, Pass, PassSubmission, ResourceBackend, TexDim, TextureDesc};
+use crate::resources::{
+    BlitOp, Format, Pass, PassSubmission, ResourceBackend, TexDim, TextureDesc,
+};
 
 fn copy<'a>(src: &'a Texture, dst: &'a Texture) -> BlitOp<'a, Metal> {
     BlitOp::CopyTexture {
@@ -55,7 +57,11 @@ fn check_copies_detects_changes_in_the_owned_recipe() {
 
     let mut packet = OwnedCopyPacket::capture(&work).expect("a direct copy packet");
     packet.copies.swap(0, 1);
-    assert_eq!(packet.compare(&work), CopyCheck::Difference, "copy order matters");
+    assert_eq!(
+        packet.compare(&work),
+        CopyCheck::Difference,
+        "copy order matters"
+    );
     packet.copies.swap(0, 1);
     packet.copies[0].src.mip = 1;
     assert_eq!(
