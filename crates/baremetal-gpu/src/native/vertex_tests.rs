@@ -32,6 +32,8 @@ fn a_draw_with_only_vertex_slot_two_submits_its_buffer() {
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
+    pub(super) texture_parent_formats: Option<(Format, Format)>,
+    pub(super) texture_view_checks: std::cell::Cell<u64>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     compute_barriers: RefCell<Vec<Vec<bool>>>,
@@ -183,6 +185,10 @@ impl ResourceBackend for Capture {
             format: view.format,
             ..*tex
         })
+    }
+    fn is_texture_view_of(&self, view: &TextureDesc, texture: &TextureDesc) -> bool {
+        self.texture_view_checks.set(self.texture_view_checks.get() + 1);
+        self.texture_parent_formats == Some((view.format, texture.format))
     }
     fn create_texture_over_memory(
         &self,
