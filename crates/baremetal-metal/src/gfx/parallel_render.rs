@@ -75,8 +75,39 @@ fn try_encode_children_with(
     };
 
     if matches!(mode, ParallelMode::Check) {
-        let serial = pass.draws.iter().map(|d| plan(d).map(|p| p.key()));
-        let children = a.iter().chain(&b).map(|p| Some(p.key()));
+        // Project the serial draw order and varying state from the original draws, not the
+        // child planner. The Metal fixture checks the resulting pixels separately.
+        let serial = pass.draws.iter().map(|d| {
+            let DrawCall::Arrays {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } = d.call
+            else {
+                return None;
+            };
+            let edges = d
+                .state
+                .scissor
+                .map_or([0, 0, extent.0, extent.1], |s| clamped_scissor(s, extent));
+            let args = [
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+                0,
+            ];
+            Some((
+                Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize,
+                edges,
+                args,
+            ))
+        });
+        let children = a.iter().chain(&b).map(|p| {
+            let (pso, s, args) = p.key();
+            Some((pso, [s.x, s.y, s.x + s.width, s.y + s.height], args))
+        });
         if !serial.eq(children) {
             tracing::warn!("metal: parallel render plan differs from serial draw order or state");
         }
