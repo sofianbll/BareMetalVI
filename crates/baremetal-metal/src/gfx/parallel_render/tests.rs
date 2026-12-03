@@ -1,9 +1,7 @@
 use super::*;
-use crate::backend::{HeapAccess, Heaps, RootArgs};
+use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs};
 use crate::gfx::{FLIGHTS_IN_TESTS, Texture};
-use crate::resources::{
-    ColorTarget, DrawState, Format, GraphicsBackend, ResourceBackend, TextureDesc,
-};
+use crate::resources::{ColorTarget, DrawState, Format, ResourceBackend, TextureDesc};
 use objc2_foundation::NSString;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
