@@ -895,6 +895,38 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
             baremetal_platform::watch::watch(&t.host.heap_ranges());
         }
     });
+    debug_submit_sleep();
+}
+
+fn parse_submit_sleep_us(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20_000)
+}
+
+/// `BAREMETAL_DEBUG_SUBMIT_SLEEP_US`: the submitting thread sleeps after each submission has let
+/// go of TITLE (capped at 20000 us). The control for `BAREMETAL_DEBUG_TITLE_HOLD_US`, which
+/// sleeps the same thread at the same point with the lock still held.
+fn debug_submit_sleep() {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| {
+        let us = parse_submit_sleep_us(std::env::var("BAREMETAL_DEBUG_SUBMIT_SLEEP_US").ok().as_deref());
+        if us != 0 {
+            tracing::info!("BAREMETAL_DEBUG_SUBMIT_SLEEP_US={us}");
+        }
+        us
+    });
+    if us != 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+}
+
+#[test]
+fn debug_submit_sleep_setting_is_off_for_missing_or_invalid_values_and_bounded() {
+    assert_eq!(parse_submit_sleep_us(None), 0);
+    assert_eq!(parse_submit_sleep_us(Some("0")), 0);
+    assert_eq!(parse_submit_sleep_us(Some("-1")), 0);
+    assert_eq!(parse_submit_sleep_us(Some("junk")), 0);
+    assert_eq!(parse_submit_sleep_us(Some("1500")), 1500);
+    assert_eq!(parse_submit_sleep_us(Some("50000")), 20_000);
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
