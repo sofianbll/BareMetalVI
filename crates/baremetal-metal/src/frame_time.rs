@@ -5,9 +5,11 @@
 mod intervals;
 
 use self::intervals::{Totals, Tracker, Window};
+use std::collections::HashMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -32,6 +34,12 @@ pub fn enabled() -> bool {
         let on = baremetal_core::switches::TRACE_FRAME_TIME.on()
             || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
         if on {
+            THREAD_TRACE.get_or_init(|| {
+                std::env::var("BAREMETAL_TRACE_THREADS").is_ok_and(|v| v == "1")
+            });
+            TITLE_HOLD_US.get_or_init(|| {
+                parse_title_hold_us(std::env::var("BAREMETAL_DEBUG_TITLE_HOLD_US").ok().as_deref())
+            });
             let _ = ORIGIN.set(Instant::now());
             intervals().start(host_clock());
         }
@@ -282,6 +290,9 @@ impl fmt::Display for Snapshot {
 pub fn count(metric: Metric, n: u64) {
     if enabled() {
         TOTAL.add(metric, n);
+        if matches!(metric, Metric::Submits) && thread_trace_enabled() {
+            with_thread_counts(|counts| counts.add(ThreadMetric::Submits, n));
+        }
     }
 }
 
@@ -363,6 +374,9 @@ impl Drop for Timer {
             if let Some(count) = self.count {
                 TOTAL.add(count, 1);
             }
+            if matches!(self.metric, Metric::Present) && thread_trace_enabled() {
+                with_thread_counts(|counts| counts.add(ThreadMetric::Presents, 1));
+            }
         }
     }
 }
@@ -375,17 +389,265 @@ pub struct LockTiming {
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
-    TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
+    let ns = nanos(held.duration_since(waiting));
+    TOTAL.add(Metric::LockWait, ns);
     TOTAL.add(Metric::LockTakes, 1);
+    if thread_trace_enabled() {
+        with_thread_counts(|counts| {
+            counts.add(ThreadMetric::Wait, ns);
+            counts.add(ThreadMetric::Takes, 1);
+        });
+    }
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
 
 /// Called immediately before the TITLE guard unlocks.
 pub fn lock_released(timing: LockTiming, kind: Metric) {
+    // Test whether the frame rate drops when submissions hold TITLE longer.
+    if matches!(kind, Metric::HoldSubmit)
+        && let Some(&us) = TITLE_HOLD_US.get()
+        && us != 0
+    {
+        std::thread::sleep(Duration::from_micros(us));
+    }
     let ns = nanos(timing.held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
     TOTAL.add(kind, ns);
     TOTAL.max(Metric::LockMaxHold, ns);
+    if thread_trace_enabled() {
+        let hold = match kind {
+            Metric::HoldSubmit => ThreadMetric::Submit,
+            Metric::HoldSync => ThreadMetric::Sync,
+            Metric::HoldList => ThreadMetric::List,
+            Metric::HoldTimer => ThreadMetric::Timer,
+            Metric::HoldFence => ThreadMetric::Fence,
+            _ => ThreadMetric::Other,
+        };
+        with_thread_counts(|counts| {
+            counts.add(ThreadMetric::Held, ns);
+            counts.add(hold, ns);
+        });
+    }
+}
+
+static THREAD_TRACE: OnceLock<bool> = OnceLock::new();
+static TITLE_HOLD_US: OnceLock<u64> = OnceLock::new();
+
+fn parse_title_hold_us(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20_000)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn thread_trace_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_THREAD_TRACE.get() {
+        return true;
+    }
+    THREAD_TRACE.get().copied().unwrap_or(false)
+}
+
+#[derive(Clone, Copy)]
+enum ThreadMetric {
+    Wait,
+    Held,
+    Submit,
+    Sync,
+    List,
+    Timer,
+    Fence,
+    Other,
+    Takes,
+    Submits,
+    Presents,
+}
+
+const THREAD_FIELDS: usize = ThreadMetric::Presents as usize + 1;
+type ThreadValues = [u64; THREAD_FIELDS];
+
+#[derive(Default)]
+struct ThreadCounts([AtomicU64; THREAD_FIELDS]);
+
+impl ThreadCounts {
+    fn add(&self, metric: ThreadMetric, value: u64) {
+        self.0[metric as usize].fetch_add(value, Relaxed);
+    }
+}
+
+static THREAD_COUNTS: OnceLock<Mutex<HashMap<u64, Arc<ThreadCounts>>>> = OnceLock::new();
+
+thread_local! {
+    static LOCAL_COUNTS: Option<Arc<ThreadCounts>> = current_thread_id().map(|tid| {
+        let mut threads = THREAD_COUNTS.get_or_init(Mutex::default)
+            .lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(threads.entry(tid).or_default())
+    });
+}
+
+fn with_thread_counts(update: impl FnOnce(&ThreadCounts)) {
+    let _ = LOCAL_COUNTS.try_with(|counts| {
+        if let Some(counts) = counts {
+            update(counts);
+        }
+    });
+}
+
+fn current_thread_id() -> Option<u64> {
+    let mut tid = 0;
+    // SAFETY: Null selects the caller; tid is writable.
+    (unsafe { libc::pthread_threadid_np(std::ptr::null_mut(), &mut tid) } == 0).then_some(tid)
+}
+
+#[derive(Default)]
+struct ThreadSample {
+    name: String,
+    cpu: u64,
+    counts: ThreadValues,
+}
+
+type ThreadSamples = HashMap<u64, ThreadSample>;
+
+unsafe extern "C" {
+    fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
+}
+
+struct MachThreads {
+    task: libc::mach_port_t,
+    ports: libc::thread_act_array_t,
+    count: usize,
+}
+
+impl MachThreads {
+    fn ports(&self) -> &[libc::thread_act_t] {
+        if self.count == 0 {
+            return &[];
+        }
+        // SAFETY: task_threads gave us this array of count initialized ports.
+        unsafe { std::slice::from_raw_parts(self.ports, self.count) }
+    }
+}
+
+impl Drop for MachThreads {
+    fn drop(&mut self) {
+        // SAFETY: each entry owns a send right and the array is a Mach allocation.
+        unsafe {
+            for &port in self.ports() {
+                mach_port_deallocate(self.task, port);
+            }
+            if self.count != 0 {
+                libc::vm_deallocate(self.task, self.ports as _, std::mem::size_of_val(self.ports()));
+            }
+        }
+    }
+}
+
+fn sample_threads() -> Option<ThreadSamples> {
+    let mut ports = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: both outputs are writable and the task port belongs to this process.
+    #[allow(deprecated)]
+    let task = unsafe { libc::mach_task_self() };
+    // SAFETY: the two output pointers are writable and the task port is valid.
+    if unsafe { libc::task_threads(task, &mut ports, &mut count) } != libc::KERN_SUCCESS {
+        return None;
+    }
+    let threads = MachThreads { task, ports, count: count as usize };
+    let mut samples: ThreadSamples =
+        threads.ports().iter().filter_map(|&p| sample_thread(p)).collect();
+    drop(threads);
+    if let Some(registry) = THREAD_COUNTS.get() {
+        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+        for (tid, sample) in &mut samples {
+            if let Some(counts) = registry.get(tid) {
+                sample.counts = counts.0.each_ref().map(|counter| counter.load(Relaxed));
+            }
+        }
+        registry.retain(|_, counts| Arc::strong_count(counts) > 1);
+    }
+    Some(samples)
+}
+
+fn sample_thread(port: libc::thread_act_t) -> Option<(u64, ThreadSample)> {
+    let mut id = std::mem::MaybeUninit::<libc::thread_identifier_info>::uninit();
+    let mut info = std::mem::MaybeUninit::<libc::thread_extended_info>::uninit();
+    let mut id_count = libc::THREAD_IDENTIFIER_INFO_COUNT;
+    let mut info_count = libc::THREAD_EXTENDED_INFO_COUNT;
+    // SAFETY: the typed output buffers and counts match the Mach flavors; only read full results.
+    let (id, info) = unsafe {
+        if libc::thread_info(
+            port, libc::THREAD_IDENTIFIER_INFO as _, id.as_mut_ptr().cast(), &mut id_count,
+        ) != libc::KERN_SUCCESS
+            || id_count != libc::THREAD_IDENTIFIER_INFO_COUNT
+            || libc::thread_info(
+                port, libc::THREAD_EXTENDED_INFO as _, info.as_mut_ptr().cast(), &mut info_count,
+            ) != libc::KERN_SUCCESS
+            || info_count != libc::THREAD_EXTENDED_INFO_COUNT
+        {
+            return None;
+        }
+        (id.assume_init(), info.assume_init())
+    };
+    let bytes = info.pth_name.map(|c| c as u8);
+    let name = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+    let name = if name.is_empty() {
+        "unnamed".into()
+    } else {
+        String::from_utf8_lossy(name).replace(|c: char| c.is_control() || c == ';', "_")
+    };
+    let cpu = info.pth_user_time.saturating_add(info.pth_system_time);
+    Some((id.thread_id, ThreadSample { name, cpu, ..Default::default() }))
+}
+
+fn format_thread_report(elapsed: Duration, before: &ThreadSamples, after: &ThreadSamples) -> String {
+    use ThreadMetric::*;
+
+    let mut threads = Vec::with_capacity(after.len());
+    for (&tid, sample) in after {
+        let previous = before.get(&tid);
+        let cpu = sample.cpu.saturating_sub(previous.map_or(0, |p| p.cpu));
+        let counts: ThreadValues = std::array::from_fn(|i| {
+            sample.counts[i].saturating_sub(previous.map_or(0, |p| p.counts[i]))
+        });
+        threads.push((tid, &sample.name, cpu, counts));
+    }
+    threads.sort_unstable_by_key(|(tid, _, cpu, counts)| {
+        (std::cmp::Reverse(cpu.saturating_add(counts[Wait as usize])), *tid)
+    });
+    let secs = elapsed.as_secs_f64();
+    let pct = |ns| ns as f64 / (secs * 10_000_000.0);
+    let mut line = format!("title threads in the last {secs:.1} s: ");
+    for (i, (tid, name, cpu, counts)) in threads.into_iter().take(16).enumerate() {
+        if i != 0 {
+            line.push_str("; ");
+        }
+        let value = |m: ThreadMetric| counts[m as usize];
+        let _ = write!(
+            line,
+            "{tid} {name} cpu={:.1}% lock_wait={:.1}% lock_held={:.1}% submit={:.1}% sync={:.1}% list={:.1}% timer={:.1}% takes={} submits={} presents={}",
+            pct(cpu), pct(value(Wait)), pct(value(Held)), pct(value(Submit)), pct(value(Sync)),
+            pct(value(List)), pct(value(Timer)), value(Takes), value(Submits), value(Presents),
+        );
+    }
+    line
+}
+
+fn report_threads(now: Instant) {
+    type Sample = (Instant, Option<ThreadSamples>);
+    static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < Duration::from_secs(1)) {
+        return;
+    }
+    let previous = last.replace((now, sample_threads()));
+    // shortcut: completed spans and live threads only, use a timeline for exact boundaries.
+    if let (Some((at, Some(previous))), Some((_, Some(current)))) = (previous, last.as_ref()) {
+        let line = format_thread_report(now.duration_since(at), &previous, current);
+        tracing::info!("{line}");
+    }
 }
 
 /// `BAREMETAL_TRACE_FRAME_TIME=2`: where the GPU's idle time
@@ -584,11 +846,108 @@ pub fn report(phase: Option<Phase>) {
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
     tracing::warn!("{line}{idle}");
+    if thread_trace_enabled() {
+        report_threads(now);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_report_ranks_cpu_and_wait_and_keeps_threads_without_lock_takes() {
+        use ThreadMetric::*;
+        let ms = |value| value * 1_000_000;
+        let sample = |name: &str, cpu, metrics: &[(ThreadMetric, u64)]| {
+            let mut sample = ThreadSample { name: name.into(), cpu: ms(cpu), ..Default::default() };
+            for &(metric, value) in metrics {
+                sample.counts[metric as usize] = value;
+            }
+            sample
+        };
+        let before = ThreadSamples::from([
+            (10, sample("worker", 500, &[])),
+            (20, sample("submitter", 100, &[(Wait, ms(100)), (Takes, 4), (Submits, 1)])),
+        ]);
+        let after = ThreadSamples::from([
+            (10, sample("worker", 1150, &[])),
+            (20, sample("submitter", 350, &[
+                (Wait, ms(600)), (Held, ms(260)), (Submit, ms(120)), (Sync, ms(70)),
+                (List, ms(40)), (Timer, ms(20)), (Fence, ms(8)), (Other, ms(2)),
+                (Takes, 11), (Submits, 3), (Presents, 1),
+            ])),
+        ]);
+        assert_eq!(
+            format_thread_report(Duration::from_secs(2), &before, &after),
+            concat!(
+                "title threads in the last 2.0 s: ",
+                "20 submitter cpu=12.5% lock_wait=25.0% lock_held=13.0% submit=6.0% sync=3.5% list=2.0% timer=1.0% takes=7 submits=2 presents=1; ",
+                "10 worker cpu=32.5% lock_wait=0.0% lock_held=0.0% submit=0.0% sync=0.0% list=0.0% timer=0.0% takes=0 submits=0 presents=0",
+            ),
+        );
+    }
+
+    #[test]
+    fn mach_finds_the_current_thread_and_accounts_for_its_cpu_time() {
+        let tid = current_thread_id().expect("pthread thread id");
+        let cpu = || sample_threads().expect("Mach thread list")[&tid].cpu;
+        let before = cpu();
+        let start = Instant::now();
+        let mut value = 1u64;
+        while start.elapsed() < Duration::from_millis(50) {
+            for _ in 0..256 {
+                value = std::hint::black_box(value.rotate_left(7).wrapping_add(1));
+            }
+        }
+        assert!(cpu() > before);
+    }
+
+    #[test]
+    fn thread_trace_attributes_a_contended_lock_to_the_two_threads() {
+        let title = Mutex::new(());
+        let current_counts = || {
+            sample_threads().expect("Mach thread list")[&current_thread_id().unwrap()].counts
+        };
+        let (holder, waiter) = std::thread::scope(|scope| {
+            TEST_THREAD_TRACE.set(true);
+            let start = Instant::now();
+            let guard = title.lock().unwrap();
+            let timing = lock_acquired(start, Metric::HoldSubmit);
+            let (waiting, arrived) = std::sync::mpsc::channel();
+            let title = &title;
+            let waiter = scope.spawn(move || {
+                TEST_THREAD_TRACE.set(true);
+                let start = Instant::now();
+                waiting.send(()).unwrap();
+                let guard = title.lock().unwrap();
+                let timing = lock_acquired(start, Metric::HoldList);
+                lock_released(timing, Metric::HoldList);
+                drop(guard);
+                current_counts()
+            });
+            arrived.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            lock_released(timing, Metric::HoldSubmit);
+            drop(guard);
+            TEST_THREAD_TRACE.set(false);
+            (current_counts(), waiter.join().unwrap())
+        });
+        assert!(holder[ThreadMetric::Held as usize] >= 30_000_000);
+        assert_eq!(holder[ThreadMetric::Held as usize], holder[ThreadMetric::Submit as usize]);
+        assert!(waiter[ThreadMetric::Wait as usize] >= 20_000_000);
+        assert_eq!(waiter[ThreadMetric::Takes as usize], 1);
+    }
+
+    #[test]
+    fn debug_title_hold_is_off_for_missing_or_invalid_values_and_bounded() {
+        assert_eq!(parse_title_hold_us(None), 0);
+        assert_eq!(parse_title_hold_us(Some("0")), 0);
+        assert_eq!(parse_title_hold_us(Some("-1")), 0);
+        assert_eq!(parse_title_hold_us(Some("junk")), 0);
+        assert_eq!(parse_title_hold_us(Some("125")), 125);
+        assert_eq!(parse_title_hold_us(Some("50000")), 20_000);
+    }
 
     #[test]
     fn report_tags_the_completed_phase_and_excludes_intervals_that_overlap_warmup() {
