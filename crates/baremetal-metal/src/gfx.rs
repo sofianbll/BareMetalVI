@@ -16,6 +16,7 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
+mod ready_packet;
 mod sealed_heap;
 pub use sealed_heap::SealedHeap;
 use objc2::Message;
@@ -2649,6 +2650,30 @@ impl GraphicsBackend for Metal {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
+    }
+
+    fn submit_ready_passes(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        _needs_work_mark: bool,
+        _parallel: Option<ParallelRenderProof>,
+    ) -> Result<(), SubmitFailure> {
+        use baremetal_core::switches::render_parallel::{Mode, config};
+        use ready_packet::CopyCheck;
+
+        if config().worker == Mode::Check {
+            match ready_packet::check_copies(work) {
+                CopyCheck::Ineligible => frame_time::count(Metric::ParallelCopyIneligible, 1),
+                CopyCheck::Match => frame_time::count(Metric::ParallelCopyChecked, 1),
+                CopyCheck::Difference => {
+                    frame_time::count(Metric::ParallelCopyChecked, 1);
+                    frame_time::count(Metric::ParallelCopyDiff, 1);
+                    tracing::warn!("owned texture-copy packet differs from the ordered submission");
+                }
+            }
+        }
+        self.submit_passes(queue, work)
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
