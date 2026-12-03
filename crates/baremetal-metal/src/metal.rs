@@ -833,9 +833,20 @@ struct JobQueue {
 
 static JOBS: std::sync::LazyLock<(std::sync::Mutex<JobQueue>, std::sync::Condvar)> =
     std::sync::LazyLock::new(Default::default);
+static PRIORITY_READY: std::sync::Condvar = std::sync::Condvar::new();
 
-/// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
-/// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
+fn worker_counts(cores: usize, fast: Option<usize>, legacy: usize, setting: Option<&str>, split: bool) -> (usize, usize) {
+    if !split {
+        return (legacy, legacy);
+    }
+    let startup = setting.and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0)
+        .unwrap_or_else(|| fast.unwrap_or(cores))
+        .clamp(1, cores.clamp(1, 8));
+    (legacy.min(startup), startup)
+}
+
+/// Starts the `pipeline-compile` threads on first use: the performance cores but two, with
+/// extra workers for split startup only. All use the lowest priority of the default QoS class.
 /// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
 /// per core at the default priority took every core from the title's threads while a cold world
 /// came into view, and the frame stopped until the backlog was gone (#605).
@@ -843,15 +854,29 @@ fn compile_workers() {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for _ in 0..baremetal_platform::thread::pool_size(cores) {
-            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+        use baremetal_core::switches::{PREWARM_FIRST, PREWARM_SPLIT, PREWARM_WORKERS};
+        let split = PREWARM_FIRST.on() && PREWARM_SPLIT.on();
+        let fast = split.then(baremetal_platform::thread::performance_cores).flatten();
+        let setting = split.then(|| PREWARM_WORKERS.var().ok()).flatten();
+        let (ordinary, startup) = worker_counts(cores, fast, baremetal_platform::thread::pool_size(cores), setting.as_deref(), split);
+        if split {
+            tracing::info!(startup, background = ordinary, "compute prewarm workers");
+        }
+        for i in 0..startup {
+            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(move || {
                 baremetal_platform::thread::lower_priority();
+                let ready = if i < ordinary { &JOBS.1 } else { &PRIORITY_READY };
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
-                        match jobs.demand.pop().or_else(|| jobs.priority.pop_front()).or_else(|| jobs.background.pop_front()) {
+                        let next = if i < ordinary {
+                            jobs.demand.pop().or_else(|| jobs.priority.pop_front()).or_else(|| jobs.background.pop_front())
+                        } else {
+                            jobs.priority.pop_front()
+                        };
+                        match next {
                             Some(job) => break job,
-                            None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
+                            None => jobs = ready.wait(jobs).unwrap_or_else(|e| e.into_inner()),
                         }
                     };
                     drop(jobs);
@@ -883,6 +908,9 @@ pub(crate) fn compile_background(jobs: impl IntoIterator<Item = Job>, blocking: 
     }
     drop(queue);
     JOBS.1.notify_all();
+    if blocking {
+        PRIORITY_READY.notify_all();
+    }
 }
 
 /// Completion notification for a new render compile. Its result stays in the Metal cache.
@@ -1479,6 +1507,31 @@ mod tests {
             .expect("a compile thread ran the job");
         assert_eq!(name.as_deref(), Some("pipeline-compile"));
         assert_eq!(qos, (baremetal_platform::thread::QOS_CLASS_DEFAULT, -15));
+    }
+
+    #[test]
+    fn split_workers_use_fast_cores_only_during_startup_and_respect_the_cap() {
+        assert_eq!(worker_counts(18, Some(6), 4, None, true), (4, 6));
+        assert_eq!(worker_counts(18, Some(6), 4, Some("99"), false), (4, 4));
+        assert_eq!(worker_counts(18, Some(6), 4, Some("99"), true), (4, 8));
+        assert_eq!(worker_counts(6, None, 4, Some("99"), true), (4, 6));
+        assert_eq!(worker_counts(18, Some(6), 4, Some("1"), true), (1, 1));
+        assert_eq!(worker_counts(18, Some(6), 4, Some("0"), true), (4, 6));
+        assert_eq!(worker_counts(18, Some(6), 4, Some("auto"), true), (4, 6));
+    }
+
+    #[test]
+    fn split_workers_reach_later_work_while_an_early_compile_is_stalled() {
+        let timeout = std::time::Duration::from_secs(3);
+        let (unblock, blocked) = std::sync::mpsc::channel();
+        let (past, reached) = std::sync::mpsc::channel();
+        let first = Box::new(move || { let _ = blocked.recv_timeout(timeout); }) as Job;
+        // More than an entire legacy batch can go past the stalled job.
+        let rest = (0..64).map(|_| Box::new(|| {}) as Job);
+        let last = Box::new(move || { let _ = past.send(()); }) as Job;
+        compile_background(std::iter::once(first).chain(rest).chain(std::iter::once(last)), false);
+        reached.recv_timeout(timeout).unwrap();
+        assert!(unblock.send(()).is_ok(), "later work should not wait for the slow compile");
     }
 
     use super::*;

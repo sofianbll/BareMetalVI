@@ -362,7 +362,7 @@ super::switches! {
     PRESENT_PLANE: Int = "unset", Gpu, Diagnostic, Value,
         "Index (from 0) of the only display plane to show, which disables plane compositing";
     PREWARM_WORKERS: Int = "auto", Gpu, Experimental, Value,
-        "Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2";
+        "Shader workers (auto: fast cores minus 2); also sets split Metal startup workers, capped at 8 and available cores";
     PROBES_ASYNC: Bool = "off", Gpu, Experimental, OnlyOne,
         "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait", requires SYNC_PROBES_OFFLOCK;
     PROBE_ONCE_A_FRAME: Bool = "on", Gpu, KillSwitch, Number,

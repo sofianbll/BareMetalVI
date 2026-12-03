@@ -122,7 +122,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_WINDOW_MAX` | string | unset | value | experimental | WIDTHxHEIGHT limit for the title's top-level window inside the work area; render targets unchanged |
 | `BAREMETAL_XMA_DUMP` | string | unset | value | diagnostic | Directory where the context words and input buffer of the first 32 enabled XMA voices are saved |
 
-## GPU host (`baremetal-gpu`) (181)
+## GPU host (`baremetal-gpu`) (183)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -217,7 +217,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PRESENT_COMPOSITE` | bool | off | number | deprecated | Composites the overlay plane over the picture in a compute pass at present (Windows host only) |
 | `BAREMETAL_PRESENT_DELAY_MS` | int | unset | value | diagnostic | Milliseconds to sleep at every present, to tell frame-driven from time-driven triggers; non-number means 0 |
 | `BAREMETAL_PRESENT_PLANE` | int | unset | value | diagnostic | Index (from 0) of the only display plane to show, which disables plane compositing |
-| `BAREMETAL_PREWARM_WORKERS` | int | auto | value | experimental | Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2 |
+| `BAREMETAL_PREWARM_WORKERS` | int | auto | value | experimental | Shader workers (auto: fast cores minus 2); also sets split Metal startup workers, capped at 8 and available cores |
 | `BAREMETAL_PROBES_ASYNC` | bool | off | only 1 | experimental | Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait (needs `BAREMETAL_SYNC_PROBES_OFFLOCK`) |
 | `BAREMETAL_PROBE_ONCE_A_FRAME` | bool | on | number | kill switch | Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork) |
 | `BAREMETAL_PROBE_PER_FRAME` | bool | off | number | experimental | Hot and blank texture probes share one time budget per presented frame instead of per submission |

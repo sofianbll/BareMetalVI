@@ -54,7 +54,7 @@ fn pool_for(cores: usize, performance: Option<usize>) -> usize {
 }
 
 /// The performance cores (`hw.perflevel0.physicalcpu`), on macOS.
-fn performance_cores() -> Option<usize> {
+pub fn performance_cores() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
