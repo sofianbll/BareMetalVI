@@ -127,10 +127,12 @@ impl Cs {
         {
             return;
         }
+        let trace = super::wait_trace::start();
         // 2 means locked with waiters, so unlocking knows to wake one.
         while word.swap(2, Ordering::Acquire) != 0 {
             wait_on_address(word, 2, None);
         }
+        super::wait_trace::finish(trace, super::wait_trace::Kind::Cs, || 0);
     }
 
     fn release(&self) {
@@ -275,11 +277,20 @@ fn srw_wait(word: &AtomicU32, seen: u32, shared: bool) {
 }
 
 pub extern "system" fn AcquireSRWLockExclusive(lock: *mut c_void) {
-    srw_acquire(srw(lock), false);
+    traced_srw_acquire(srw(lock), false);
 }
 
 pub extern "system" fn AcquireSRWLockShared(lock: *mut c_void) {
-    srw_acquire(srw(lock), true);
+    traced_srw_acquire(srw(lock), true);
+}
+
+fn traced_srw_acquire(word: &AtomicU32, shared: bool) {
+    if let Err(seen) = srw_try(word, shared) {
+        let trace = super::wait_trace::start();
+        srw_wait(word, seen, shared);
+        srw_acquire(word, shared);
+        super::wait_trace::finish(trace, super::wait_trace::Kind::Srw, || 0);
+    }
 }
 
 pub extern "system" fn TryAcquireSRWLockExclusive(lock: *mut c_void) -> u8 {
@@ -326,6 +337,15 @@ fn sleep_condition(
     let word = condition(cv);
     let ticket = word.load(Ordering::Acquire);
     release();
+    let trace = if ms == 0 { None } else { super::wait_trace::start() };
+    let finish = |got| {
+        use super::wait_trace::{Kind, finish, waker};
+        if got {
+            finish(trace, Kind::Cond, || waker(cv as usize));
+        } else {
+            finish(trace, Kind::Timeout, || 0);
+        }
+    };
     let deadline = (ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
     loop {
         // A wake between the load and the wait changes the word, and the
@@ -340,6 +360,7 @@ fn sleep_condition(
             Some(d) => match d.checked_duration_since(Instant::now()) {
                 Some(left) if !left.is_zero() => Some(left),
                 _ => {
+                    finish(false);
                     reacquire();
                     set_error(ERROR_TIMEOUT);
                     return 0;
@@ -347,11 +368,13 @@ fn sleep_condition(
             },
         };
         if !wait_on_address(word, ticket, left) {
+            finish(false);
             reacquire();
             set_error(ERROR_TIMEOUT);
             return 0;
         }
         if deadline.is_none() || word.load(Ordering::Acquire) != ticket {
+            finish(true);
             reacquire();
             return 1;
         }
@@ -408,12 +431,14 @@ pub extern "system" fn SleepConditionVariableSRW(
 
 pub extern "system" fn WakeConditionVariable(cv: *mut c_void) {
     let word = condition(cv);
+    super::wait_trace::wake(cv as usize);
     word.fetch_add(1, Ordering::AcqRel);
     wake_one(word);
 }
 
 pub extern "system" fn WakeAllConditionVariable(cv: *mut c_void) {
     let word = condition(cv);
+    super::wait_trace::wake(cv as usize);
     word.fetch_add(1, Ordering::AcqRel);
     wake_all(word);
 }
@@ -510,6 +535,11 @@ pub extern "system" fn WaitOnAddress(
         stripe.push(Arc::clone(&waiter));
         waiter
     };
+    let trace = super::wait_trace::start();
+    let finish_wake = || {
+        use super::wait_trace::{Kind, finish, waker};
+        finish(trace, Kind::Addr, || waker(addr));
+    };
     while waiter.woken.load(Ordering::Acquire) == 0 {
         let left = match deadline {
             None => None,
@@ -521,14 +551,18 @@ pub extern "system" fn WaitOnAddress(
         wait_on_address(&waiter.woken, 0, left);
     }
     if waiter.woken.load(Ordering::Acquire) != 0 {
+        finish_wake();
         return 1;
     }
     let mut stripe = super::lock(addr_stripe(addr));
     if waiter.woken.load(Ordering::Acquire) != 0 {
+        drop(stripe);
+        finish_wake();
         return 1;
     }
     stripe.retain(|w| !Arc::ptr_eq(w, &waiter));
     drop(stripe);
+    super::wait_trace::finish(trace, super::wait_trace::Kind::Timeout, || 0);
     set_error(ERROR_TIMEOUT);
     0
 }
@@ -541,6 +575,7 @@ pub extern "system" fn WakeByAddressSingle(address: *mut c_void) {
     let woken = {
         let mut stripe = super::lock(addr_stripe(addr));
         stripe.iter().position(|w| w.addr == addr).map(|i| {
+            super::wait_trace::wake(addr);
             let w = stripe.remove(i);
             w.woken.store(1, Ordering::Release);
             w
@@ -562,6 +597,9 @@ pub extern "system" fn WakeByAddressAll(address: *mut c_void) {
         let mut i = 0;
         while i < stripe.len() {
             if stripe[i].addr == addr {
+                if woken.is_empty() {
+                    super::wait_trace::wake(addr);
+                }
                 let w = stripe.remove(i);
                 w.woken.store(1, Ordering::Release);
                 woken.push(w);

@@ -36,6 +36,7 @@ mod unwinding;
 mod sync;
 mod system;
 pub(crate) mod ucrt;
+mod wait_trace;
 mod winhttp;
 mod winsock;
 mod wasapi;
@@ -117,7 +118,9 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
+    let trace = if ms == 0 { None } else { wait_trace::start() };
     sleep_with(ms, std::thread::yield_now, thread::sleep);
+    wait_trace::finish(trace, wait_trace::Kind::Sleep, || 0);
 }
 
 fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {
@@ -646,9 +649,14 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    e.set();
+    signal_event(&e);
     sync::signalled();
     1
+}
+
+fn signal_event(event: &Event) {
+    wait_trace::wake(std::ptr::from_ref(event) as usize);
+    event.set();
 }
 
 pub extern "system" fn ResetEvent(handle: *mut c_void) -> i32 {
@@ -704,6 +712,7 @@ pub extern "system" fn ReleaseSemaphore(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    wait_trace::wake(Arc::as_ptr(&s) as usize);
     match s.release(count as u32) {
         Some(before) => {
             sync::signalled();
@@ -731,6 +740,14 @@ pub(crate) enum Waitable {
 }
 
 impl Waitable {
+    fn trace_key(&self) -> usize {
+        match self {
+            Self::Event(e) => Arc::as_ptr(e) as usize,
+            Self::Semaphore(s) => Arc::as_ptr(s) as usize,
+            Self::Mutex(m) => Arc::as_ptr(m) as usize,
+        }
+    }
+
     fn of(handle: *mut c_void) -> Option<Waitable> {
         match lock(&HANDLES).get(&(handle as usize)) {
             Some(Object::Event(e)) => Some(Waitable::Event(e.clone())),
@@ -763,13 +780,16 @@ impl Waitable {
         match self {
             Waitable::Event(e) => {
                 if !e.is_manual() {
-                    e.set();
+                    signal_event(e);
                     true
                 } else {
                     false
                 }
             }
-            Waitable::Semaphore(s) => s.release(1).is_some(),
+            Waitable::Semaphore(s) => {
+                wait_trace::wake(Arc::as_ptr(s) as usize);
+                s.release(1).is_some()
+            }
             Waitable::Mutex(m) => m.release() == Some(true),
         }
     }
@@ -781,7 +801,18 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let trace = if ms == 0 { None } else { wait_trace::start() };
     let got = object.wait(timeout);
+    if got {
+        let kind = match &object {
+            Waitable::Event(_) => wait_trace::Kind::Event,
+            Waitable::Semaphore(_) => wait_trace::Kind::Sem,
+            Waitable::Mutex(_) => wait_trace::Kind::Mutex,
+        };
+        wait_trace::finish(trace, kind, || wait_trace::waker(object.trace_key()));
+    } else {
+        wait_trace::finish(trace, wait_trace::Kind::Timeout, || 0);
+    }
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0
@@ -849,7 +880,21 @@ pub extern "system" fn WaitForMultipleObjects(
         return WAIT_FAILED;
     };
     let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
+    let trace = if ms == 0 { None } else { wait_trace::start() };
     let r = sync::wait_multiple(&objects, wait_all != 0, timeout);
+    if r == WAIT_TIMEOUT {
+        wait_trace::finish(trace, wait_trace::Kind::Timeout, || 0);
+    } else if let Some(object) = objects.get(r as usize) {
+        wait_trace::finish(trace, wait_trace::Kind::Multi, || {
+            let id = wait_trace::waker(object.trace_key());
+            // Wait-all does not identify a single wake source.
+            if wait_all != 0 && !objects.iter().all(|o| wait_trace::waker(o.trace_key()) == id) {
+                0
+            } else {
+                id
+            }
+        });
+    }
     if let Some(&h) = handles.get(r as usize) {
         watched(h as usize, "multi wait got it", count);
     }
@@ -989,7 +1034,7 @@ pub extern "system" fn CreateThread(
                     tracing::warn!("title thread ends, code {code:#x}");
                 }
                 lock(&finished.state).exit_code = code;
-                finished.done.set();
+                signal_event(&finished.done);
                 sync::signalled();
             },
         )

@@ -1305,6 +1305,7 @@ impl MutexObject {
             return None;
         }
         if self.count.fetch_sub(1, Ordering::Relaxed) == 1 {
+            super::wait_trace::wake(std::ptr::from_ref(self) as usize);
             self.owner.store(0, Ordering::Release);
             self.free.release(1);
             Some(true)
@@ -1441,7 +1442,7 @@ fn timer_worker(inner: Arc<TimerInner>) {
         let generation = st.generation;
         let now = Instant::now();
         if now >= deadline {
-            inner.event.set();
+            super::signal_event(&inner.event);
             st.arm = (!period.is_zero()).then(|| (now + period, period));
             drop(st);
             super::sync::signalled();
@@ -1528,7 +1529,7 @@ pub extern "system" fn SetWaitableTimer(
     timer.event.reset();
     let fired_now = first.is_zero();
     if fired_now {
-        timer.event.set();
+        super::signal_event(&timer.event);
         st.arm = (!period.is_zero()).then(|| (now + period, period));
     } else {
         st.arm = Some((now + first, period));
