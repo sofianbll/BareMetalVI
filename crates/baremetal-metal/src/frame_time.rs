@@ -224,6 +224,7 @@ metrics! {
     QueryResolves => ("query_resolves", Count),
     OcclusionQueries => ("occlusion_queries", Count),
     QueriesBegun => ("queries_begun", Count),
+    GateDispatches => ("gate_dispatches", Count),
 }
 
 impl Metric {

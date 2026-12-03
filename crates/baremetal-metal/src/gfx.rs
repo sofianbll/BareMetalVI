@@ -5234,6 +5234,7 @@ impl Metal {
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
+        frame_time::count(Metric::GateDispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         Ok(())
@@ -5326,6 +5327,7 @@ impl Metal {
         let width = records.len().min(64);
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
+        frame_time::count(Metric::GateDispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         Ok(())
