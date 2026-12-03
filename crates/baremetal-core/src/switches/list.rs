@@ -497,6 +497,8 @@ super::switches! {
         "Logs each DXGI format the title uses that the native host does not map, once, with use counts";
     TRACE_FREED: Bool = "off", Gpu, Diagnostic, SetNotZero,
         "Logs host and GPU uses of title memory that the title's allocator has freed";
+    TRACE_FRAME_REUSE: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Compares adjacent presented title frames: pass structure, draw and dispatch skeletons, and visible binding changes";
     TRACE_HEAP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hashes, plus all, +all or 1 for a 15-frame scan summary; logs bindless heap state";
     TRACE_HEAP_SET: Int = "unset", Gpu, Diagnostic, Value,

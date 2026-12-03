@@ -80,6 +80,8 @@ mod indirect_run;
 #[cfg(target_os = "macos")]
 mod render_checks;
 #[cfg(target_os = "macos")]
+mod frame_reuse;
+#[cfg(target_os = "macos")]
 mod render_prep;
 #[cfg(target_os = "macos")]
 mod submit_domains;

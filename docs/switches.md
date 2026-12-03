@@ -283,6 +283,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_FLOW_WHEN` | string | unset | value | diagnostic | File path: the flow capture also waits until that file exists, then removes it (needs `BAREMETAL_TRACE_FLOW`) |
 | `BAREMETAL_TRACE_FORMATS` | bool | off | set, not 0 | diagnostic | Logs each DXGI format the title uses that the native host does not map, once, with use counts |
 | `BAREMETAL_TRACE_FREED` | bool | off | set, not 0 | diagnostic | Logs host and GPU uses of title memory that the title's allocator has freed |
+| `BAREMETAL_TRACE_FRAME_REUSE` | bool | off | only 1 | diagnostic | Compares adjacent presented title frames: pass structure, draw and dispatch skeletons, and visible binding changes |
 | `BAREMETAL_TRACE_HEAP_DRAWS` | list | unset | value | diagnostic | Comma list of shader hashes, plus all, +all or 1 for a 15-frame scan summary; logs bindless heap state |
 | `BAREMETAL_TRACE_HEAP_SET` | int | unset | value | diagnostic | Frames: every 64 frames reports heap residency, including entries no bound table named for that long |
 | `BAREMETAL_TRACE_HOLD` | bool | off | set | diagnostic | Logs each queue head when it is first found held and when it goes on |

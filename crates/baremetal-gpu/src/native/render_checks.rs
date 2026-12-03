@@ -111,6 +111,7 @@ pub(super) fn observe_backend<B: GraphicsBackend, T>(
     observation: Option<&mut WaterObservation>, work: &PassSubmission<'_, B>, needs_work_mark: bool,
     submit: impl FnOnce() -> T,
 ) -> T {
+    super::frame_reuse::observe_passes(work);
     let Some(observation) = observation else { return submit() };
     observation.needs.wait = !work.waits.is_empty();
     observation.needs.fill = work.passes.iter().any(|pass| {

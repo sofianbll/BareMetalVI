@@ -1038,6 +1038,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
                         let paid = host.pay_fills_on_cpu(&refs);
                         stats.refused += 1;
+                        #[cfg(target_os = "macos")]
+                        super::frame_reuse::missed_piece();
                         tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
                         return;
                     }
@@ -1074,11 +1076,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let mut water = super::render_checks::WaterObservation::new(
                 back.water_only(), ours.is_some(), epoch_sig.is_some(),
             );
-            match frame_overlap::encode(leases.clone(), || {
+            #[cfg(target_os = "macos")]
+            let reuse = super::frame_reuse::Piece::begin();
+            let submitted = frame_overlap::encode(leases.clone(), || {
                 host.execute_inner(
                     &q, &refs, &[], &signals, #[cfg(target_os = "macos")] water.as_mut(),
                 )
-            }) {
+            });
+            #[cfg(target_os = "macos")]
+            if let Some(reuse) = reuse {
+                reuse.finish(queue, host, &refs, submitted.is_ok());
+            }
+            match submitted {
                 Ok(()) => {
                     let _selected = back.submitted(host, textures, ours, leases);
                     #[cfg(target_os = "macos")]
@@ -1146,6 +1155,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }) {
                         Ok(false) => return false,
                         Ok(true) => {
+                            super::frame_reuse::presented();
                             if let Some((mode, plafond_presentations)) = baremetal_core::switches::debug_plafond::record_presented() {
                                 frame_time::maximum(Metric::CeilingPresents, plafond_presentations);
                                 if plafond_presentations == 1 || plafond_presentations.is_multiple_of(16) {
