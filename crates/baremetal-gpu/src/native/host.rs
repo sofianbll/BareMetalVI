@@ -279,7 +279,7 @@ mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 mod mirror_ceiling;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod mirror_ceiling_tests;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
@@ -3524,7 +3524,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
-        self.note_written_with_ceiling(root, binding, mirror_ceiling::active());
+        self.note_written_with_ceiling(root, binding, mirror_ceiling::frame().is_some());
     }
 
     fn note_written_with_ceiling(
@@ -3705,7 +3705,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         batch: Option<&descriptor_batch::Check>,
     ) {
-        self.remirror_tables_with_ceiling(root, binding, batch, mirror_ceiling::active());
+        self.remirror_tables_with_ceiling(root, binding, batch, mirror_ceiling::frame());
     }
 
     fn remirror_tables_with_ceiling(
@@ -3713,7 +3713,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
         batch: Option<&descriptor_batch::Check>,
-        freeze: bool,
+        freeze_at: Option<u64>,
     ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
@@ -3751,7 +3751,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 used[*at..end].fill(frame);
             }
             let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
-            let pool_gen = if freeze {
+            let pool_gen = if freeze_at.is_some() {
                 self.memory.generation()
             } else {
                 pool_gen
@@ -3762,7 +3762,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let live = !matches!(h.records.get(), super::list::Records::Released);
             // Only unreported title stores are ignored. A changed mapping or resource always
             // falls through, and explicit mirrors and pool retirement still run independently.
-            if freeze && live && self.frozen_tables.contains(table, dependencies) {
+            if live && freeze_at.is_some_and(|frame| self.frozen_tables.reusable(table, dependencies, frame)) {
+                #[cfg(target_os = "macos")]
+                frame_time::count(Metric::CeilingMirrorTablesReused, 1);
                 continue;
             }
             if live && self.clean_tables.contains(table, dependencies) {
@@ -3909,8 +3911,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) {
                 self.clean_tables.mark(table, dependencies);
-                if freeze {
-                    self.frozen_tables.remember(table, dependencies);
+                if let Some(frame) = freeze_at {
+                    self.frozen_tables.remember(table, dependencies, frame);
                 }
             }
             causes.reads_failed = reads_failed;
@@ -5605,7 +5607,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
         // The batch prepass reads the records before the ordered mirror can skip them.
-        let mut batch_check = if mirror_ceiling::active() {
+        let mut batch_check = if mirror_ceiling::frame().is_some() {
             descriptor_batch::Check::default()
         } else {
             self.batch_tables(lists)

@@ -1,9 +1,8 @@
 //! Destructive-to-picture diagnostics, one independent intervention per run.
 
 use super::{
-    DEBUG_PLAFOND_DEPART_IMAGE, DEBUG_PLAFOND_DISPATCH, DEBUG_PLAFOND_ENCODAGE,
-    DEBUG_PLAFOND_ENREGISTREMENT, DEBUG_PLAFOND_GPU, DEBUG_PLAFOND_MIROIR, DEBUG_PLAFOND_TEXTURES,
-    Switch, ValueEvidence,
+    DEBUG_PLAFOND_DEPART_IMAGE, DEBUG_PLAFOND_DISPATCH, DEBUG_PLAFOND_ENCODAGE, DEBUG_PLAFOND_GPU,
+    DEBUG_PLAFOND_MIROIR, DEBUG_PLAFOND_TEXTURES, Switch, ValueEvidence,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,16 +14,14 @@ pub enum Mode {
     Dispatch,
     Gpu,
     Textures,
-    Enregistrement,
 }
 
-const MODES: [(Mode, Switch); 6] = [
+const MODES: [(Mode, Switch); 5] = [
     (Mode::Miroir, DEBUG_PLAFOND_MIROIR),
     (Mode::Encodage, DEBUG_PLAFOND_ENCODAGE),
     (Mode::Dispatch, DEBUG_PLAFOND_DISPATCH),
     (Mode::Gpu, DEBUG_PLAFOND_GPU),
     (Mode::Textures, DEBUG_PLAFOND_TEXTURES),
-    (Mode::Enregistrement, DEBUG_PLAFOND_ENREGISTREMENT),
 ];
 
 const DEFAULT_START: u64 = 1800;
@@ -98,7 +95,7 @@ mod tests {
         for (index, (mode, _)) in MODES.into_iter().enumerate() {
             assert_eq!(select(std::array::from_fn(|i| i == index)), Ok(Some(mode)));
         }
-        assert_eq!(select([true; 6]), Err(()));
+        assert_eq!(select([true; MODES.len()]), Err(()));
     }
 
     #[test]

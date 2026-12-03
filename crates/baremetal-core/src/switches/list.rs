@@ -249,8 +249,6 @@ super::switches! {
         "Drops every non-indexed draw, so targets hold only the indexed (content) draws";
     DEBUG_PLAFOND_DEPART_IMAGE: Int = "1800", Gpu, Diagnostic, Value,
         "Present count before the selected ceiling test begins; 0 starts immediately. Never use in a player profile.";
-    DEBUG_PLAFOND_ENREGISTREMENT: Bool = "off", Gpu, Diagnostic, OnlyOne,
-        "Ceiling: skips list execution except ordering work. False picture; never use in a player profile.";
     DEBUG_PLAFOND_MIROIR: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "Ceiling: reuses previously mirrored tables. False picture; never use in a player profile.";
     DEBUG_PLAFOND_TEXTURES: Bool = "off", Gpu, Diagnostic, OnlyOne,

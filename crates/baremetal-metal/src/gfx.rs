@@ -2892,6 +2892,7 @@ impl Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                    frame_time::count(Metric::DrawsPrepared, rp.draws.len() as u64);
                     let mut children_encoded = false;
                     if !drop_draws && let Some(proof) = parallel {
                         frame_time::count(Metric::ParallelRenderCandidate, 1);
@@ -2915,6 +2916,7 @@ impl Metal {
                         && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
                         && self.encode_render(encode_cb, draw, set_on_queue, encode_order, &mut attached_heaps, Some(&loads), plafond).is_ok()
                     {
+                        frame_time::count(Metric::DrawsPrepared, draw.draws.len() as u64);
                         first_unfolded_pass = n + offset + 1;
                         Ok(())
                     } else {
@@ -2923,6 +2925,9 @@ impl Metal {
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                    if gpu && let Some(order) = order {
+                        order.barrier();
+                    }
                     self.encode_blit(&cb, ops, order)
                 }
                 Pass::ClearColorRects { target, color, rects } => {
@@ -5456,6 +5461,7 @@ impl Metal {
         if active.is_empty() {
             return Ok(());
         }
+        frame_time::count(Metric::DispatchesPrepared, active.len() as u64);
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();

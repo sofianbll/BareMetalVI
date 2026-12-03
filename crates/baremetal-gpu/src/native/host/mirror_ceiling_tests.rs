@@ -18,36 +18,39 @@ fn mirror_ceiling_reuses_only_a_seen_span_of_the_same_live_heap() {
     host.memory.mapped(va, pool.len, &pool, 0);
     let heap = host.heap(HeapKind::Resource, start, 2).unwrap();
     let roots = [Some(Root::Table(heap.clone(), 0))];
-    let mirror = |active| host.remirror_tables_with_ceiling(&roots, None, None, active);
+    let mirror = |frame| host.remirror_tables_with_ceiling(&roots, None, None, frame);
     let write = |offset| {
         record(start, View::Constant(va as u64 + offset, 256));
     };
 
     write(0);
-    mirror(false);
+    mirror(None);
     write(256);
-    mirror(false);
+    mirror(None);
     assert_eq!(heap.heap.borrow()[&0], (pool.base + 256, 256));
 
     write(512);
-    mirror(true);
+    mirror(Some(7));
     assert_eq!(heap.heap.borrow()[&0], (pool.base + 512, 256));
     write(768);
-    let trace = super::super::descriptor_trace::capture(|| mirror(true));
+    mirror(Some(7));
+    assert_eq!(heap.heap.borrow()[&0], (pool.base + 768, 256));
+    write(896);
+    let trace = super::super::descriptor_trace::capture(|| mirror(Some(8)));
     assert!(trace.heaps.is_empty(), "the warmed table does not scan");
-    assert_eq!(heap.heap.borrow()[&0], (pool.base + 512, 256));
+    assert_eq!(heap.heap.borrow()[&0], (pool.base + 768, 256));
 
     // Explicit descriptor writes keep updating the very same backend heap.
     host.mirror(start).unwrap();
-    mirror(true);
-    assert_eq!(heap.heap.borrow()[&0], (pool.base + 768, 256));
+    mirror(Some(8));
+    assert_eq!(heap.heap.borrow()[&0], (pool.base + 896, 256));
 
     // A replacement may reuse the title address with a larger heap.
     host.drop_heap(start);
     let replacement = host.heap(HeapKind::Resource, start, 3).unwrap();
     let roots = [Some(Root::Table(replacement.clone(), 0))];
     write(1024);
-    host.remirror_tables_with_ceiling(&roots, None, None, true);
+    host.remirror_tables_with_ceiling(&roots, None, None, Some(8));
     assert_eq!(replacement.heap.borrow()[&0], (pool.base + 1024, 256));
 }
 
@@ -70,7 +73,7 @@ fn mirror_ceiling_rechecks_the_buffer_on_remap_and_unmap() {
     };
     host.memory.mapped(va, pool.len, &pool, 0);
     record(start, View::Constant(va as u64, 256));
-    host.remirror_tables_with_ceiling(&roots, None, None, true);
+    host.remirror_tables_with_ceiling(&roots, None, None, Some(7));
     assert_eq!(heap.heap.borrow()[&0], (pool.base, 256));
 
     let replacement = PoolInfo {
@@ -79,11 +82,11 @@ fn mirror_ceiling_rechecks_the_buffer_on_remap_and_unmap() {
         ..pool
     };
     host.memory.mapped(va, replacement.len, &replacement, 0);
-    host.remirror_tables_with_ceiling(&roots, None, None, true);
+    host.remirror_tables_with_ceiling(&roots, None, None, Some(8));
     assert_eq!(heap.heap.borrow()[&0], (replacement.base, 256));
 
     host.memory.unmapped(va, replacement.len);
-    host.remirror_tables_with_ceiling(&roots, None, None, true);
+    host.remirror_tables_with_ceiling(&roots, None, None, Some(9));
     assert_eq!(heap.heap.borrow()[&0].1, 0, "unmapped buffer becomes null");
 }
 
@@ -109,11 +112,11 @@ fn mirror_ceiling_collects_writes_for_the_reused_gpu_view() {
         )
     };
     write(old);
-    host.remirror_tables_with_ceiling(&roots, None, None, true);
+    host.remirror_tables_with_ceiling(&roots, None, None, Some(7));
     assert_eq!(heap.shown(0), Some(old));
 
     write(new);
-    host.remirror_tables_with_ceiling(&roots, None, None, true);
+    host.remirror_tables_with_ceiling(&roots, None, None, Some(8));
     host.note_written_with_ceiling(&roots, None, true);
     assert_eq!(host.take_written(), vec![old]);
     host.note_written_with_ceiling(&roots, None, false);
