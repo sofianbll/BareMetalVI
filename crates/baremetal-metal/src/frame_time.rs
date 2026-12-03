@@ -498,8 +498,8 @@ fn with_thread_counts(update: impl FnOnce(&ThreadCounts)) {
 
 fn current_thread_id() -> Option<u64> {
     let mut tid = 0;
-    // SAFETY: Null selects the caller; tid is writable.
-    (unsafe { libc::pthread_threadid_np(std::ptr::null_mut(), &mut tid) } == 0).then_some(tid)
+    // SAFETY: zero selects the caller; tid is writable.
+    (unsafe { libc::pthread_threadid_np(0, &mut tid) } == 0).then_some(tid)
 }
 
 #[derive(Default)]
