@@ -1612,6 +1612,7 @@ mod tests {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/macos/native-binary.sh");
         let out = std::process::Command::new("/bin/bash")
+            .env_remove(baremetal_core::switches::APP_GAME_MODE.name)
             .args([
                 "-c",
                 "chmod +x \"$1\" && source \"$2\" && stage_native_bundle \"$1\"",
@@ -1639,7 +1640,7 @@ mod tests {
                 let gm: *mut AnyObject = msg_send![bundle, objectForInfoDictionaryKey: &*gm_key];
                 assert!(!gm.is_null());
                 let gm_bool: Bool = msg_send![gm, boolValue];
-                assert!(gm_bool.as_bool());
+                assert!(!gm_bool.as_bool());
             }
         });
         let _ = std::fs::remove_dir_all(&dir);

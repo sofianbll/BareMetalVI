@@ -290,12 +290,16 @@ test_launch_without_cargo() {
   contains 'https://rustup.rs'
 }
 test_game_mode_bundle() {
+  unset BAREMETAL_APP_GAME_MODE
   launch "$default"
   local plist="$default/release/baremetal.app/Contents/Info.plist"
   [[ $(/usr/bin/plutil -extract LSApplicationCategoryType raw -o - "$plist") == "public.app-category.games" ]] || fail "wrong category"
-  [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "true" ]] || fail "Game Mode not enabled"
+  [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "false" ]] || fail "Game Mode enabled by default"
   [[ $(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle executable"
   [[ $(/usr/bin/plutil -extract CFBundleName raw -o - "$plist") == "baremetal" ]] || fail "wrong bundle name"
+  BAREMETAL_APP_GAME_MODE=1 run_script run-native.sh --console series-s "$input"
+  [[ "$rc" == 0 ]] || fail "Game Mode opt-in run failed: $rc"
+  [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "true" ]] || fail "Game Mode opt-in not applied"
   # Rebuilding baremetal refreshes the staged bundle copy on the next run.
   cat > "$default/release/baremetal" <<'UPDATED'
 #!/bin/bash
@@ -305,6 +309,7 @@ UPDATED
   chmod +x "$default/release/baremetal"
   run_script run-native.sh --console series-s "$input"
   [[ "$rc" == 0 ]] || fail "re-run failed: $rc"
+  [[ $(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "$plist") == "false" ]] || fail "Game Mode opt-in persisted"
   [[ $(cat "$RECORD") == "updated:$default/release/baremetal.app/Contents/MacOS/baremetal" ]] || fail "bundle copy was not refreshed"
 
   # On a real Mach-O binary, ad-hoc codesign rewrites Contents/MacOS/baremetal so `cmp -s`
