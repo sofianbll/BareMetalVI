@@ -1,13 +1,13 @@
 use super::{Job, PresentBackend, Title, keys_to_sync};
-use baremetal_core::switches::debug_plafond::Mode;
+use baremetal_core::switches::debug_plafond::{Mode, Modes};
 
 impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     /// Omit probes and ordinary refresh uploads, not first loads or resource maintenance.
     pub(in crate::native) fn ceiling_texture_jobs(
         &mut self,
-        mode: Option<Mode>,
+        mode: Modes,
     ) -> Option<Vec<Job>> {
-        if !matches!(mode, Some(Mode::Textures)) {
+        if !mode.contains(Mode::Textures) {
             return None;
         }
         let mut dirty = self.begin_sync();

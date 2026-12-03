@@ -50,7 +50,7 @@ fn encodage_preserves_a_foldable_clear_but_removes_the_draw() {
                 passes: &[Pass::Render(clear), Pass::Render(draw)],
             },
             None,
-            mode,
+            mode.map_or_else(Plafonds::default, Plafonds::from),
         )
         .unwrap();
         assert!(m.wait(&done, 1 + u64::from(mode.is_some()), 5000));
@@ -60,17 +60,19 @@ fn encodage_preserves_a_foldable_clear_but_removes_the_draw() {
 
 #[test]
 fn dispatch_keeps_direct_draws_but_removes_compute_and_indirect_draws() {
-    check_shader_work(Plafond::Dispatch, 0);
+    check_shader_work(Plafond::Dispatch.into(), 0);
 }
 
 #[test]
 fn gpu_keeps_blits_waits_and_signals_but_never_commits_shader_work() {
     // Both the second-queue candidate and the split-buffer path.
-    check_shader_work(Plafond::Gpu, 0);
-    check_shader_work(Plafond::Gpu, 1);
+    check_shader_work(Plafond::Gpu.into(), 0);
+    check_shader_work(Plafond::Gpu.into(), 1);
+    let combined = [Plafond::Gpu, Plafond::Dispatch, Plafond::Encodage].into_iter().collect();
+    check_shader_work(combined, 1);
 }
 
-fn check_shader_work(limit: Plafond, per: usize) {
+fn check_shader_work(limit: Plafonds, per: usize) {
     let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
     let mut m = Metal::new()
         .unwrap()
@@ -101,7 +103,9 @@ fn check_shader_work(limit: Plafond, per: usize) {
     );
     m.name_pipeline(&compute, "c51c51c5");
 
-    for mode in [None, Some(limit)] {
+    for mode in [Plafonds::default(), limit] {
+        let gpu = mode.contains(Plafond::Gpu);
+        let dispatch = mode.contains(Plafond::Dispatch);
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         // SAFETY: offsets name disjoint, aligned ranges in this anonymous page.
@@ -175,7 +179,7 @@ fn check_shader_work(limit: Plafond, per: usize) {
         assert_eq!(m.command_buffers() - before, if per == 0 { 1 } else { 4 });
         assert_eq!(
             m.side_passes() - side_before,
-            u64::from(per == 0 && mode != Some(Plafond::Gpu))
+            u64::from(per == 0 && !gpu)
         );
         assert_eq!(m.completed(&done), 0);
         m.submit_passes(
@@ -199,16 +203,17 @@ fn check_shader_work(limit: Plafond, per: usize) {
         let observed = unsafe { at(16).cast::<[u32; 3]>().read() };
         assert_eq!(
             observed,
-            [if mode.is_none() { 42 } else { 0 }, 0x5a5a5a5a, 0x3c3c3c3c]
+            [if gpu || dispatch { 0 } else { 42 }, 0x5a5a5a5a, 0x3c3c3c3c]
         );
-        let (direct, indirect, gates) = match mode {
-            None => (GREEN_PIXEL, GREEN_PIXEL, 2),
-            Some(Plafond::Dispatch) => (GREEN_PIXEL, BLUE_PIXEL, 0),
-            Some(Plafond::Gpu) => ([17; 4], [17; 4], 2),
-            _ => unreachable!(),
+        let (direct, indirect) = if gpu {
+            ([17; 4], [17; 4])
+        } else if dispatch {
+            (GREEN_PIXEL, BLUE_PIXEL)
+        } else {
+            (GREEN_PIXEL, GREEN_PIXEL)
         };
         assert_eq!(pixel(&m, &direct_target), direct);
         assert_eq!(pixel(&m, &indirect_target), indirect);
-        assert_eq!(m.gate_dispatches() - gates_before, gates);
+        assert_eq!(m.gate_dispatches() - gates_before, if dispatch { 0 } else { 2 });
     }
 }

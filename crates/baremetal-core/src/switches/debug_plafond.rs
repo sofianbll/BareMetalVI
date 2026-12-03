@@ -1,9 +1,10 @@
-//! Destructive-to-picture diagnostics, one independent intervention per run.
+//! Destructive-to-picture diagnostics. The selected interventions arm together.
 
 use super::{
     DEBUG_PLAFOND_DEPART_IMAGE, DEBUG_PLAFOND_DISPATCH, DEBUG_PLAFOND_ENCODAGE, DEBUG_PLAFOND_GPU,
     DEBUG_PLAFOND_MIROIR, DEBUG_PLAFOND_TEXTURES, Switch, ValueEvidence,
 };
+use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -14,6 +15,45 @@ pub enum Mode {
     Dispatch,
     Gpu,
     Textures,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modes(u8);
+
+impl Modes {
+    pub fn contains(self, mode: Mode) -> bool {
+        self.0 & (1 << mode as u8) != 0
+    }
+
+    fn selected(self) -> Option<Self> {
+        (self.0 != 0).then_some(self)
+    }
+}
+
+impl From<Mode> for Modes {
+    fn from(mode: Mode) -> Self {
+        Self(1 << mode as u8)
+    }
+}
+
+impl FromIterator<Mode> for Modes {
+    fn from_iter<T: IntoIterator<Item = Mode>>(modes: T) -> Self {
+        modes.into_iter().fold(Self::default(), |selected, mode| {
+            Self(selected.0 | Self::from(mode).0)
+        })
+    }
+}
+
+impl fmt::Debug for Modes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                MODES.into_iter()
+                    .map(|(mode, _)| mode)
+                    .filter(|&mode| self.contains(mode)),
+            )
+            .finish()
+    }
 }
 
 const MODES: [(Mode, Switch); 5] = [
@@ -37,11 +77,11 @@ struct Progress {
 }
 
 impl Progress {
-    fn arm(&self, mode: Option<Mode>, frame: u64, start: u64) -> Option<Mode> {
+    fn arm(&self, mode: Option<Modes>, frame: u64, start: u64) -> Option<Modes> {
         mode.filter(|_| frame >= start && !self.armed.swap(true, Ordering::AcqRel))
     }
 
-    fn record(&self, mode: Option<Mode>) -> Option<(Mode, u64)> {
+    fn record(&self, mode: Option<Modes>) -> Option<(Modes, u64)> {
         let mode = mode?;
         self.armed
             .load(Ordering::Acquire)
@@ -49,17 +89,12 @@ impl Progress {
     }
 }
 
-fn select(enabled: [bool; MODES.len()]) -> Result<Option<Mode>, ()> {
-    let mut selected = MODES
+fn select(enabled: [bool; MODES.len()]) -> Modes {
+    MODES
         .into_iter()
         .zip(enabled)
-        .filter_map(|((mode, _), on)| on.then_some(mode));
-    let first = selected.next();
-    if selected.next().is_some() {
-        Err(())
-    } else {
-        Ok(first)
-    }
+        .filter_map(|((mode, _), on)| on.then_some(mode))
+        .collect()
 }
 
 fn start_at(raw: Option<&str>) -> (u64, ValueEvidence) {
@@ -78,34 +113,35 @@ fn start_at(raw: Option<&str>) -> (u64, ValueEvidence) {
     }
 }
 
-fn config() -> (Option<Mode>, u64) {
-    static CONFIG: OnceLock<(Option<Mode>, u64)> = OnceLock::new();
+fn config() -> (Modes, u64) {
+    static CONFIG: OnceLock<(Modes, u64)> = OnceLock::new();
     *CONFIG.get_or_init(|| {
-        let mode = select(MODES.map(|(_, switch)| switch.on())).unwrap_or_else(|()| {
-            eprintln!("baremetal: DEBUG_PLAFOND disabled: select exactly one ceiling diagnostic");
-            None
-        });
+        let mode = select(MODES.map(|(_, switch)| switch.on()));
         (mode, DEBUG_PLAFOND_DEPART_IMAGE.read_value(start_at))
     })
 }
 
-pub fn requested() -> Option<Mode> {
-    config().0
+pub fn requested() -> Option<Modes> {
+    config().0.selected()
 }
 
-pub fn active() -> Option<Mode> {
+pub fn active() -> Modes {
     let (mode, start) = config();
-    mode.filter(|_| start == 0 || PROGRESS.armed.load(Ordering::Acquire))
+    if start == 0 || PROGRESS.armed.load(Ordering::Acquire) {
+        mode
+    } else {
+        Modes::default()
+    }
 }
 
-/// Return the mode once, when Present first reaches the starting frame.
-pub fn observe_present(frame: u64) -> Option<Mode> {
+/// Return the set once, when Present first reaches the starting frame.
+pub fn observe_present(frame: u64) -> Option<Modes> {
     let (mode, start) = config();
-    PROGRESS.arm(mode, frame, start)
+    PROGRESS.arm(mode.selected(), frame, start)
 }
 
 /// Count only a presentation accepted by the backend, including headless presentations.
-pub fn record_presented() -> Option<(Mode, u64)> {
+pub fn record_presented() -> Option<(Modes, u64)> {
     PROGRESS.record(requested())
 }
 
@@ -121,13 +157,17 @@ mod tests {
     #[test]
     fn every_ceiling_is_off_by_default_and_independent() {
         assert_eq!(
-            select(MODES.map(|(_, switch)| switch.on_for(None))),
-            Ok(None)
+            select(MODES.map(|(_, switch)| switch.on_for(None))).selected(),
+            None
         );
-        for (index, (mode, _)) in MODES.into_iter().enumerate() {
-            assert_eq!(select(std::array::from_fn(|i| i == index)), Ok(Some(mode)));
+        for mask in 0..(1 << MODES.len()) {
+            let enabled = std::array::from_fn(|i| mask & (1 << i) != 0);
+            let selected = select(enabled);
+            assert_eq!(selected.selected().is_some(), mask != 0);
+            for ((mode, _), on) in MODES.into_iter().zip(enabled) {
+                assert_eq!(selected.contains(mode), on, "{mode:?} in mask {mask}");
+            }
         }
-        assert_eq!(select([true; MODES.len()]), Err(()));
     }
 
     #[test]
@@ -139,7 +179,12 @@ mod tests {
 
     #[test]
     fn only_a_selected_and_armed_ceiling_counts_presentations() {
-        for (mode, _) in MODES {
+        let all = select([true; MODES.len()]);
+        for mode in MODES
+            .map(|(mode, _)| Modes::from(mode))
+            .into_iter()
+            .chain([all])
+        {
             let progress = Progress::default();
             assert_eq!(progress.record(Some(mode)), None);
             assert_eq!(progress.arm(Some(mode), 7, 8), None);

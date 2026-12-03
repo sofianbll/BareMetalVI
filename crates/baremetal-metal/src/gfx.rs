@@ -9,7 +9,7 @@ use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, S
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
-use baremetal_core::switches::debug_plafond::{Mode as Plafond, active as active_plafond};
+use baremetal_core::switches::debug_plafond::{Mode as Plafond, Modes as Plafonds, active as active_plafond};
 
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
@@ -2689,7 +2689,7 @@ impl Metal {
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         parallel: Option<ParallelRenderProof>,
-        plafond: Option<Plafond>,
+        plafond: Plafonds,
     ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
@@ -2715,9 +2715,9 @@ impl Metal {
         } else {
             None
         };
-        let gpu = plafond == Some(Plafond::Gpu);
-        let drop_draws = plafond == Some(Plafond::Encodage);
-        let drop_dispatches = plafond == Some(Plafond::Dispatch);
+        let gpu = plafond.contains(Plafond::Gpu);
+        let drop_draws = plafond.contains(Plafond::Encodage);
+        let drop_dispatches = plafond.contains(Plafond::Dispatch);
         let shadow_needed = gpu && work.passes.iter().any(|p| !matches!(p, Pass::Blit(_) | Pass::Upscale(_)));
         let mut shadow = self.plafond_shadow(shadow_needed).map_err(SubmitFailure::uncommitted)?;
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
@@ -4224,7 +4224,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         dispatches: &[crate::backend::Dispatch<'_, Metal>],
         set_on_queue: bool,
-        plafond: Option<Plafond>,
+        plafond: Plafonds,
     ) -> Option<(u64, Result<(), String>)> {
         let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let mut sides = self.sides.borrow_mut();
@@ -5436,10 +5436,10 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
-        plafond: Option<Plafond>,
+        plafond: Plafonds,
     ) -> Result<(), String> {
-        let drop_dispatches = plafond == Some(Plafond::Dispatch);
-        let gpu = plafond == Some(Plafond::Gpu);
+        let drop_dispatches = plafond.contains(Plafond::Dispatch);
+        let gpu = plafond.contains(Plafond::Gpu);
         static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5682,7 +5682,7 @@ impl Metal {
             order,
             attached_heaps,
             None,
-            None,
+            Plafonds::default(),
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5713,10 +5713,10 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
         folded: Option<&clear_fold::ClearLoads>,
-        plafond: Option<Plafond>,
+        plafond: Plafonds,
     ) -> Result<(), String> {
-        let drop_draws = plafond == Some(Plafond::Encodage);
-        let drop_dispatches = plafond == Some(Plafond::Dispatch);
+        let drop_draws = plafond.contains(Plafond::Encodage);
+        let drop_dispatches = plafond.contains(Plafond::Dispatch);
         if drop_draws && folded.is_none() && !debug_plafond::has_render_clear(rp) {
             return Ok(());
         }
@@ -5844,7 +5844,7 @@ impl Metal {
                 o.wait_compute(&c);
             }
             let g = self.encode_gates(&c, &records, set_on_queue)?;
-            if self.trace_fails && plafond != Some(Plafond::Gpu) {
+            if self.trace_fails && !plafond.contains(Plafond::Gpu) {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {

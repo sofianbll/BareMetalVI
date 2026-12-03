@@ -1,18 +1,18 @@
 use super::*;
-use baremetal_core::switches::debug_plafond::Mode;
+use baremetal_core::switches::debug_plafond::{Mode, Modes};
 
 #[test]
 fn texture_ceiling_drains_dirty_and_keeps_initial_and_gpu_capable_uploads() {
     use super::offlock_probe_tests::fixture;
 
     for (mode, expected) in [
-        (None, &[0, 1, 2, 3][..]),
-        (Some(Mode::Textures), &[1, 2, 3][..]),
+        (Modes::default(), &[0, 1, 2, 3][..]),
+        (Modes::from(Mode::Textures), &[1, 2, 3][..]),
     ] {
         let mut title = fixture(&[], 4);
         let size = title.textures[&0].info.layout.size as usize;
         let memory = vec![0x42; size];
-        let active = mode.is_some();
+        let active = mode.contains(Mode::Textures);
         let old = crate::native::content_hash::hash(&vec![0x11; size]);
         for t in title.textures.values_mut() {
             t.info.memory = memory.as_ptr();
