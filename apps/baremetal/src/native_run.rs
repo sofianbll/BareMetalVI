@@ -467,6 +467,9 @@ unsafe impl Send for Launch {}
 /// bridged ones (the title is Windows x64), the runtime's physical-memory pools feed the GPU's
 /// pool table, and fence events signal the title's event handles.
 fn connect_gpu() {
+    if let Some(mode) = baremetal_core::switches::debug_plafond::requested() {
+        tracing::warn!(?mode, "ceiling diagnostic requested; the picture and gameplay will be invalid");
+    }
     tracing::info!(
         settings = ?baremetal_core::switches::render_parallel::config(),
         "parallel render settings"

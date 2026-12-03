@@ -15,6 +15,7 @@
 
 use std::ffi::{OsStr, OsString};
 
+pub mod debug_plafond;
 mod list;
 mod observability;
 pub mod render_parallel;

@@ -2020,6 +2020,9 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
         trace_present(resource, planes);
     }
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(mode) = baremetal_core::switches::debug_plafond::observe_present(frame) {
+        tracing::warn!(?mode, frame, "ceiling diagnostic active; picture and gameplay are invalid");
+    }
     pipeline_trace::present(frame);
     note_present_gap();
     super::exposure::presented();

@@ -247,6 +247,14 @@ super::switches! {
         "Binds render targets without their depth attachment";
     DEBUG_ONLY_INDEXED: Bool = "off", Gpu, Diagnostic, Set,
         "Drops every non-indexed draw, so targets hold only the indexed (content) draws";
+    DEBUG_PLAFOND_DEPART_IMAGE: Int = "1800", Gpu, Diagnostic, Value,
+        "Present count before the selected ceiling test begins; 0 starts immediately. Never use in a player profile.";
+    DEBUG_PLAFOND_ENREGISTREMENT: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Ceiling: skips list execution except ordering work. False picture; never use in a player profile.";
+    DEBUG_PLAFOND_MIROIR: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Ceiling: reuses previously mirrored tables. False picture; never use in a player profile.";
+    DEBUG_PLAFOND_TEXTURES: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Ceiling: skips texture synchronization after warmup. False picture; never use in a player profile.";
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
@@ -591,6 +599,12 @@ super::switches! {
         "Probes nine pixels per presented frame, counts blank-movie green frames, logs present pacing each second";
     DEBUG_MESH_DEPTH_ONLY: Bool = "off", Metal, Diagnostic, Set,
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
+    DEBUG_PLAFOND_DISPATCH: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Ceiling: skips compute dispatches and dependent indirect draws. False picture; never use in a player profile.";
+    DEBUG_PLAFOND_ENCODAGE: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Ceiling: skips draw encoding after host preparation. False picture; never use in a player profile.";
+    DEBUG_PLAFOND_GPU: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Ceiling: discards encoded GPU work except queue progress. False picture; never use in a player profile.";
     DEPTH_CLEAR_SKIP_UNUSED_PLANE: Bool = "off", Metal, Experimental, OnlyOne,
         "Omits the untouched plane in standalone depth/stencil clears (#745, expires 2026-12-16)";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
