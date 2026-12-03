@@ -1,3 +1,60 @@
+//! A proof of one pool mapping for an indirect run, not a read of its GPU arguments.
+
+use super::memory::PoolTable;
+
+/// A snapshot of the run's addresses. The caller must separately retain the matching pool
+/// backing through GPU completion; this proof does not pin memory.
+pub(super) struct Run<'a> {
+    pub(super) pool_id: usize,
+    pub(super) first_ptr: *const u8,
+    pub(super) generation: u64,
+    pools: &'a PoolTable,
+    stride: usize,
+    count: u32,
+}
+
+impl Run<'_> {
+    pub(super) fn record(&self, pools: &PoolTable, index: u32) -> Option<*const u8> {
+        if index >= self.count
+            || !std::ptr::eq(self.pools, pools)
+            || pools.generation() != self.generation
+        {
+            return None;
+        }
+        // The entire last record fits, so every smaller record offset fits too.
+        Some(self.first_ptr.wrapping_add(index as usize * self.stride))
+    }
+}
+
+pub(super) fn prove_run(
+    pools: &PoolTable,
+    first: u64,
+    stride: u32,
+    count: u32,
+    size: u64,
+) -> Option<Run<'_>> {
+    let last = u64::from(count.checked_sub(1)?) * u64::from(stride);
+    let span = last.checked_add(size.max(1))?;
+    let len = usize::try_from(span).ok()?;
+    pools.with_linear_mapping(first, span, |pool, first_ptr, _| {
+        let addr = first_ptr as usize;
+        let offset = addr.checked_sub(pool.base)?;
+        addr.checked_add(len)?;
+        if pool.base == 0 || offset.checked_add(len)? > pool.len {
+            return None;
+        }
+        Some(Run {
+            pool_id: pool.id,
+            first_ptr,
+            // Read the table generation under the walk's lock, not the range's mapping version.
+            generation: pools.generation(),
+            pools,
+            stride: stride as usize,
+            count,
+        })
+    })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

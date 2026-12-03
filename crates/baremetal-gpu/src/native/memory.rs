@@ -217,6 +217,8 @@ impl PoolTable {
 
     /// Runs with the mapped pool held stable against observer changes. The mapping version
     /// changes when any byte in the range is remapped, even to the same physical pages.
+    /// A [`Self::generation`] read in `use_mapping` matches the locked walk: observer changes
+    /// publish the new table generation before releasing this lock.
     pub(super) fn with_linear_mapping<T>(
         &self, addr: u64, len: u64, use_mapping: impl FnOnce(&PoolInfo, *const u8, u64) -> T,
     ) -> Option<T> {
@@ -226,11 +228,12 @@ impl PoolTable {
         );
         let g = self.lock();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
-        if addr >= at + m.len {
+        let mut title_end = at.checked_add(m.len)?;
+        if addr >= title_end {
             return None;
         }
         let end = addr.checked_add(len)?;
-        let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
+        let mut pool_end = m.offset.checked_add(m.len)?;
         let mut mapped_at = m.mapped_at;
         while end > title_end {
             let next = g.maps.get(&title_end)?;
@@ -238,12 +241,13 @@ impl PoolTable {
             if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
                 return None;
             }
-            title_end += next.len;
-            pool_end += next.len;
+            title_end = title_end.checked_add(next.len)?;
+            pool_end = pool_end.checked_add(next.len)?;
             mapped_at = mapped_at.max(next.mapped_at);
         }
         let pool = g.pools.get(&m.pool)?;
-        Some(use_mapping(pool, (pool.base + m.offset + (addr - at)) as *const u8, mapped_at))
+        let ptr = pool.base.checked_add(m.offset)?.checked_add(addr - at)? as *const u8;
+        Some(use_mapping(pool, ptr, mapped_at))
     }
 
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
