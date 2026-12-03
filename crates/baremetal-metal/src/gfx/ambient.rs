@@ -203,6 +203,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         pass: &AmbientPass<Rc<Texture>>,
         order: Option<&Order<'_>>,
+        drop_dispatches: bool,
     ) -> Result<(), String> {
         let mut ambient = self.ambient.borrow_mut();
         if matches!(pass.stage, AmbientStage::Sky) {
@@ -352,7 +353,9 @@ impl Metal {
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
             encoder.setComputePipelineState(&pipeline);
-            encoder.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*group));
+            if !drop_dispatches {
+                encoder.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*group));
+            }
         }
         if let Some(order) = order {
             order.update_compute(&encoder);
