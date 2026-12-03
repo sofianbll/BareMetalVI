@@ -864,7 +864,7 @@ mod tests {
     #[test]
     fn thread_report_ranks_cpu_and_wait_and_keeps_threads_without_lock_takes() {
         use ThreadMetric::*;
-        let ms = |value| value * 1_000_000;
+        let ms = |value: u64| value * 1_000_000;
         let sample = |name: &str, cpu, metrics: &[(ThreadMetric, u64)]| {
             let mut sample = ThreadSample { name: name.into(), cpu: ms(cpu), ..Default::default() };
             for &(metric, value) in metrics {
