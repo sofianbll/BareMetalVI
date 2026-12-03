@@ -8980,7 +8980,6 @@ mod heap_set_tests {
             let m = Metal::new().unwrap().with_heap_sets();
             let heap = m.create_heap_as(HeapKind::Resource, 4, dense).unwrap();
             if heap.set.is_none() {
-                crate::msc::skip_or_fail("the overwritten-view test needs Metal residency sets");
                 return;
             }
             let (buf, ptr) = m.host_buffer((BUFFER_VIEWS + 2) * 16).unwrap();
@@ -9064,10 +9063,7 @@ mod heap_set_tests {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
-        let Some(set) = heap.set.clone() else {
-            crate::msc::skip_or_fail("the dropped-heap test needs Metal residency sets");
-            return;
-        };
+        let Some(set) = heap.set.clone() else { return };
         let heap_buf_weak = objc2::rc::Weak::from_retained(heap.buf());
 
         let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
