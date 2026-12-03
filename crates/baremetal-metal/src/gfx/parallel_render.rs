@@ -124,6 +124,7 @@ fn target_extent(
     let [color] = pass.color.as_slice() else {
         return None;
     };
+    // `Texture` currently has no IOSurface import path; if one is added, reject those imports.
     let tex = &*color.texture.tex;
     let extent = (tex.width(), tex.height());
     let depth = desc.depthAttachment();
@@ -143,7 +144,6 @@ fn target_extent(
         || tex.parentTexture().is_some()
         || tex.buffer().is_some()
         || tex.heap().is_some()
-        || tex.iosurface().is_some()
         || extent.0 == 0
         || extent.1 == 0
         || desc.renderTargetArrayLength() > 1
