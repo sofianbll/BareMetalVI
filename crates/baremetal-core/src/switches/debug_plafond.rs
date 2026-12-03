@@ -48,7 +48,8 @@ impl fmt::Debug for Modes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
             .entries(
-                MODES.into_iter()
+                MODES
+                    .into_iter()
                     .map(|(mode, _)| mode)
                     .filter(|&mode| self.contains(mode)),
             )
