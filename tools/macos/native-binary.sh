@@ -117,8 +117,7 @@ stage_native_bundle() {
 }
 
 # Wraps the built host executable in a minimal .app bundle beside it so macOS
-# sees an Info.plist with LSApplicationCategoryType=public.app-category.games
-# and LSSupportsGameMode=true, allowing Game Mode to engage in full screen (#29).
+# sees a game bundle. Opt out of macOS Game Mode unless explicitly requested.
 # Prints the bundled executable path.
 stage_native_bundle_locked() {
   local bin="$1"
@@ -167,12 +166,15 @@ stage_native_bundle_locked() {
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.games</string>
   <key>LSSupportsGameMode</key>
-  <true/>
+  <false/>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
 </plist>
 PLIST
+  if [[ ${BAREMETAL_APP_GAME_MODE:-0} == 1 ]]; then
+    /usr/bin/plutil -replace LSSupportsGameMode -bool true "$plist.tmp" || return 1
+  fi
   if [[ "$name" != baremetal ]]; then
     /usr/bin/plutil -replace CFBundleDisplayName -string "$name" "$plist.tmp" || return 1
     if (( ${#name} <= 15 )); then

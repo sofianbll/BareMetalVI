@@ -109,10 +109,10 @@ if (( relift )) || [[ ! -f "$lift/.inputs" ]]; then
     { echo "The lift failed: see the output above. Run again to continue (the lift is incremental)." >&2; exit 1; }
 fi
 export BAREMETAL_LIFT_DIR="$lift"
-# Only windowed runs need an application bundle (and its Game Mode registration).
+# Only windowed runs need an application bundle.
 app_bin=$bin
 if [[ -z "${headless[0]:-}" ]]; then
-  app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
+  app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage the application bundle for $bin" >&2; exit 1; }
 fi
 
 mkdir -p runs || exit 1
@@ -127,6 +127,10 @@ fi
   [[ -z "$forced_console" ]] || echo "# $forced_console"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   echo "# arm64, lifted title in $lift"
+  if [[ "$app_bin" != "$bin" ]]; then
+    eligibility=$(/usr/bin/plutil -extract LSSupportsGameMode raw -o - "${app_bin%/MacOS/baremetal}/Info.plist") || exit 1
+    echo "# BAREMETAL_APP_GAME_MODE effective=$eligibility (bundle eligibility)"
+  fi
 } > "$log"
 
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
