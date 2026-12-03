@@ -1490,7 +1490,7 @@ fn dynamic_table_modes_mirror_a_raw_record_replaced_after_binding() {
     (h.dense_entries, h.fast_buffers, h.record_loads) = (true, true, true);
     h.memory.mapped(VA as usize, pool.len, &pool, 0);
     let mut slots = [[0u32; 8]; 16];
-    let mut staging = [0u32; 8];
+    let mut staging = [[0u32; 8]; 2];
     let heap = h.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, slots.len()).unwrap();
     let roots = [Some(Root::Table(heap.clone(), 0))];
     let raw = |address: u64| {
@@ -1502,14 +1502,18 @@ fn dynamic_table_modes_mirror_a_raw_record_replaced_after_binding() {
         crate::descriptor::View::Placed(false, res, desc)
     };
     for (run, offset) in [0, 256].into_iter().enumerate() {
-        crate::descriptor::record(staging.as_mut_ptr() as u64, raw(VA + offset as u64));
-        let record = record_at(staging.as_ptr() as u64);
-        assert_eq!(crate::descriptor::view_records().plain_buffer(record).is_some(), mode != "off");
-        slots.fill(staging); // the guest may copy a descriptor without calling the host
+        for (index, slot) in staging.iter_mut().enumerate() {
+            crate::descriptor::record(slot.as_mut_ptr() as u64, raw(VA + offset as u64 + index as u64 * 64));
+            let record = record_at(slot.as_ptr() as u64);
+            assert_eq!(crate::descriptor::view_records().plain_buffer(record).is_some(), mode != "off");
+        }
+        for (index, slot) in slots.iter_mut().enumerate() {
+            *slot = staging[index % 2]; // the guest may copy a descriptor without calling the host
+        }
         h.remirror_tables(&roots, None);
         assert_eq!(h.backend.writes.get(), (run as u64 + 1) * 16);
         assert_eq!(heap.heap.borrow()[&0], (pool.base + offset, 32));
-        assert_eq!(heap.heap.borrow()[&15], (pool.base + offset, 32));
+        assert_eq!(heap.heap.borrow()[&15], (pool.base + offset + 64, 32));
     }
 }
 

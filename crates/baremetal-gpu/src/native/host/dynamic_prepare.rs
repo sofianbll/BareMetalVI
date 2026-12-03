@@ -186,14 +186,11 @@ impl Batch {
                 }
                 Some(candidate) => {
                     let expected = reference();
-                    if self.recipe_mode == Mode::Check {
-                        let _ = select_recipe(Mode::Check, entry.recipe, || expected);
-                    }
                     frame_time::count(Metric::ParallelBatchChecked, 1);
                     if candidate != expected {
                         frame_time::count(Metric::ParallelBatchDiff, 1);
                     }
-                    expected
+                    select_recipe(self.recipe_mode, entry.recipe, || expected).unwrap_or(expected)
                 }
                 None => select_recipe(self.recipe_mode, entry.recipe, reference)
                     .unwrap_or_else(reference),
