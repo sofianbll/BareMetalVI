@@ -4,7 +4,7 @@
 //! schedule with `aeskeygenassist`, encrypt, `aesimc` decrypt), a bitwise carry-less multiply and the
 //! SDM/AMD definitions written out in Rust, and, for the ymm forms, the already differentially tested
 //! xmm forms applied to each half.
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![allow(unused_variables)]
 
 #[macro_use]
@@ -12,6 +12,14 @@ mod common;
 
 use common::*;
 use iced_x86::code_asm::*;
+use std::cmp::Ordering;
+
+fn have_arm_tools() -> bool {
+    std::process::Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
 
 fn clmul(a: u64, b: u64) -> u128 {
     (0..64)
@@ -106,7 +114,7 @@ fn aes128(a: &mut CodeAssembler, vex: bool) -> Result<(), IcedError> {
 
 #[test]
 fn aes128_fips197_known_answer() {
-    if !have_tools() {
+    if !have_arm_tools() {
         return;
     }
     let cases = vec![
@@ -134,7 +142,7 @@ fn aes128_fips197_known_answer() {
 /// A ymm instruction against the same xmm instruction on each half.
 #[test]
 fn vaes_and_vpclmulqdq_ymm_equal_two_xmm() {
-    if !have_tools() {
+    if !have_arm_tools() {
         return;
     }
     let mut v = vec![];
@@ -185,7 +193,7 @@ fn vaes_and_vpclmulqdq_ymm_equal_two_xmm() {
 
 #[test]
 fn pclmulqdq_matches_bitwise_reference() {
-    if !have_tools() {
+    if !have_arm_tools() {
         return;
     }
     let case_for = |name: &'static str, imm: i32| {
@@ -227,7 +235,7 @@ fn pclmulqdq_matches_bitwise_reference() {
 
 #[test]
 fn sse4a_insertq_extrq_known_answers() {
-    if !have_tools() {
+    if !have_arm_tools() {
         return;
     }
     let mut cases = vec![];
@@ -317,7 +325,7 @@ fn sse4a_insertq_extrq_known_answers() {
 
 #[test]
 fn adcx_adox_known_answers() {
-    if !have_tools() {
+    if !have_arm_tools() {
         return;
     }
     // cf/of input chosen by the snippet name: cmp sets CF=1 (0 < 1) or CF=0; `mov r9, -1; add r9, r9` sets CF.
@@ -388,7 +396,7 @@ fn adcx_adox_known_answers() {
 
 #[test]
 fn evex_qword_min_max_known_answers() {
-    if !have_tools() {
+    if !have_arm_tools() {
         return;
     }
     // Rosetta 2 has no AVX-512: the unmasked 128-bit forms a title DLL uses, against Rust's own min/max.
@@ -419,5 +427,49 @@ fn evex_qword_min_max_known_answers() {
             _ => a.max(b),
         };
         assert_eq!((l.w[8], l.w[9]), (want, want), "{} {a:#x} {b:#x}", l.name);
+    }
+}
+
+#[test]
+fn comiss_and_ucomiss_drive_ordered_and_unordered_jumps() {
+    let mut cases = vec![];
+    macro_rules! compare {
+        ($($op:ident),*) => { $(
+            cases.push(case("kat", stringify!($op), Kind::Fl, |a, _| {
+                a.movd(xmm0, ecx)?;
+                a.movd(xmm1, edx)?;
+                a.cmp(rcx, rdx)?;
+                a.$op(xmm0, xmm1)?;
+                fl(a, "czsop")?;
+                macro_rules! jump {
+                    ($j:ident, $off:expr) => {{
+                        let mut skip = a.create_label();
+                        a.$j(skip)?;
+                        a.mov(byte_ptr(r8 + $off), 1)?;
+                        a.set_label(&mut skip)?;
+                    }};
+                }
+                // Inverted jumps skip marking the original condition as taken.
+                jump!(jnp, 8);
+                jump!(jp, 9);
+                jump!(jbe, 10);
+                jump!(ja, 11);
+                a.ret()
+            }));
+        )* };
+    }
+    compare!(comiss, ucomiss, vcomiss, vucomiss);
+    let lines = run_arm_only("kat_comiss", cases);
+    assert_eq!(lines.len(), 1200);
+    for l in lines {
+        let a = f32::from_bits(l.a as u32);
+        let b = f32::from_bits(l.b as u32);
+        let (flags, jumps) = match a.partial_cmp(&b) {
+            Some(Ordering::Less) => (1, [0, 1, 0, 1]),
+            Some(Ordering::Equal) => (1 << 8, [0, 1, 0, 1]),
+            Some(Ordering::Greater) => (0, [0, 1, 1, 0]),
+            None => (1 | 1 << 8 | 1 << 32, [1, 0, 0, 1]),
+        };
+        assert_eq!((l.w[0], &l.w[1].to_le_bytes()[..4]), (flags, &jumps[..]), "{} {:?} {:?}", l.name, a, b);
     }
 }
