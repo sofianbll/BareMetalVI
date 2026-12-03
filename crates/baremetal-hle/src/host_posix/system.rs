@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use baremetal_gpu::clock;
@@ -787,8 +787,22 @@ pub extern "system" fn GetTimeFormatEx(
 
 // System information.
 
+fn parse_debug_cpu_count(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse().ok().filter(|n| (1..=64).contains(n))
+}
+
 fn cpus() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+    let host = || std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("BAREMETAL_DEBUG_CPU_COUNT");
+        let count = parse_debug_cpu_count(raw.as_deref().ok());
+        if !matches!(raw, Err(std::env::VarError::NotPresent)) {
+            let announced = count.unwrap_or_else(host).min(64);
+            tracing::info!("title processor count: {announced}");
+        }
+        count
+    }).unwrap_or_else(host)
 }
 
 pub extern "system" fn GetNativeSystemInfo(out: *mut u8) {
@@ -3091,6 +3105,16 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_cpu_count_setting_accepts_only_one_to_sixty_four() {
+        assert_eq!(parse_debug_cpu_count(None), None);
+        assert_eq!(parse_debug_cpu_count(Some("0")), None);
+        assert_eq!(parse_debug_cpu_count(Some("1")), Some(1));
+        assert_eq!(parse_debug_cpu_count(Some("64")), Some(64));
+        assert_eq!(parse_debug_cpu_count(Some("65")), None);
+        assert_eq!(parse_debug_cpu_count(Some("bad")), None);
+    }
+
     #[test]
     fn the_consoles_cpu_has_avx_and_avx2() {
         use super::IsProcessorFeaturePresent as present;

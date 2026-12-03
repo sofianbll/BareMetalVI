@@ -11,7 +11,9 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use opus_pure::OpusDecoder;
 #[cfg(windows)]
@@ -150,6 +152,67 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn parse_debug_apu_spin_us(value: Option<&str>) -> Option<u64> {
+    value.map(|v| v.trim().parse::<u64>().unwrap_or(0).min(5000))
+}
+
+struct ProcessTrace {
+    origin: Instant,
+    decode_start: Instant,
+    spin_us: u64,
+}
+
+impl ProcessTrace {
+    fn start() -> Option<Self> {
+        static SPIN_US: OnceLock<Option<u64>> = OnceLock::new();
+        let us = (*SPIN_US.get_or_init(|| match std::env::var("BAREMETAL_DEBUG_APU_SPIN_US") {
+            Ok(value) => parse_debug_apu_spin_us(Some(&value)),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => Some(0),
+        }))?;
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let origin = *ORIGIN.get_or_init(Instant::now);
+        let start = Instant::now();
+        if us == 0 {
+            return Some(Self { origin, decode_start: start, spin_us: 0 });
+        }
+        let delay = Duration::from_micros(us);
+        while start.elapsed() < delay {
+            std::hint::spin_loop();
+        }
+        let decode_start = Instant::now();
+        let spin_us = decode_start.duration_since(start).as_micros() as u64;
+        Some(Self { origin, decode_start, spin_us })
+    }
+}
+
+impl Drop for ProcessTrace {
+    fn drop(&mut self) {
+        static LAST_US: AtomicU64 = AtomicU64::new(0);
+        static PROCESS_COUNT: AtomicU64 = AtomicU64::new(0);
+        static DECODE_US: AtomicU64 = AtomicU64::new(0);
+        static SPIN_US: AtomicU64 = AtomicU64::new(0);
+        let now = Instant::now();
+        PROCESS_COUNT.fetch_add(1, Relaxed);
+        DECODE_US.fetch_add(now.duration_since(self.decode_start).as_micros() as u64, Relaxed);
+        SPIN_US.fetch_add(self.spin_us, Relaxed);
+        let at = now.duration_since(self.origin).as_micros() as u64;
+        let last = LAST_US.load(Relaxed);
+        if at.saturating_sub(last) >= 5_000_000
+            && LAST_US.compare_exchange(last, at, Relaxed, Relaxed).is_ok()
+        {
+            // shortcut: concurrent commands can straddle these counter swaps, serialize only for exact windows.
+            let n = PROCESS_COUNT.swap(0, Relaxed);
+            let decode_ms = DECODE_US.swap(0, Relaxed) as f64 / 1000.0;
+            let spin_ms = SPIN_US.swap(0, Relaxed) as f64 / 1000.0;
+            let secs = (at - last) as f64 / 1_000_000.0;
+            tracing::info!(
+                "apu commands in the last {secs:.1} s: process={n} decode_ms={decode_ms:.1} spin_ms={spin_ms:.1}"
+            );
+        }
+    }
+}
+
 pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
@@ -261,6 +324,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    let _trace = if id.kind == PROCESS { ProcessTrace::start() } else { None };
     let mut state = lock(connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
@@ -435,6 +499,16 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
+
+    #[test]
+    fn debug_apu_spin_setting_distinguishes_unset_from_zero_and_caps_delay() {
+        assert_eq!(parse_debug_apu_spin_us(None), None);
+        assert_eq!(parse_debug_apu_spin_us(Some("0")), Some(0));
+        assert_eq!(parse_debug_apu_spin_us(Some("-1")), Some(0));
+        assert_eq!(parse_debug_apu_spin_us(Some("bad")), Some(0));
+        assert_eq!(parse_debug_apu_spin_us(Some("125")), Some(125));
+        assert_eq!(parse_debug_apu_spin_us(Some("9000")), Some(5000));
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
