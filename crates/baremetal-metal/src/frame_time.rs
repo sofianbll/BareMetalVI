@@ -211,6 +211,19 @@ metrics! {
     OcclusionQueries => ("occlusion_queries", Count),
     QueriesBegun => ("queries_begun", Count),
     GateDispatches => ("gate_dispatches", Count),
+    ParallelCopyChecked => ("par_copy_checked", Count),
+    ParallelCopyDiff => ("par_copy_diff", Count),
+    ParallelCopyIneligible => ("par_copy_ineligible", Count),
+    ParallelPrepChecked => ("par_prep_checked", Count),
+    ParallelPrepDiff => ("par_prep_diff", Count),
+    ParallelPrepRefused => ("par_prep_refused", Count),
+    ParallelRenderEncoded => ("par_render_encoded", Count),
+    WaterPieces => ("water_pieces", Count),
+    WaterPiecesHit => ("water_pieces_hit", Count),
+    WaterPiecesUnknown => ("water_pieces_unknown", Count),
+    WaterPiecesRefused => ("water_pieces_refused", Count),
+    WaterOnlyNoCopy => ("water_only_no_copy", Count),
+    WaterOnlyBackendUs => ("water_only_backend_us", Count),
 }
 
 impl Metric {

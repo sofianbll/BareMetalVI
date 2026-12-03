@@ -25,7 +25,7 @@ use baremetal_core::frame_overlap;
 #[cfg(target_os = "macos")]
 use baremetal_core::frame_overlap::Lease;
 #[cfg(target_os = "macos")]
-use baremetal_metal::frame_time::{Metric, Timer};
+use baremetal_metal::frame_time::{self, Metric, Timer};
 
 /// A wait for a memory value (`Wait32BitValueX`, `Wait64BitValueX`): the value at `address`
 /// (`bytes` 4 or 8, masked) compared with `reference` by a D3D12 comparison function.
@@ -1070,9 +1070,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else {
                 lists.iter().flat_map(|l| l.frame_leases.iter().cloned()).collect()
             };
-            match frame_overlap::encode(leases.clone(), || host.execute(&q, &refs, &[], &signals)) {
+            #[cfg(target_os = "macos")]
+            let mut water = super::render_checks::WaterObservation::new(
+                back.water_only(), ours.is_some(), epoch_sig.is_some(),
+            );
+            match frame_overlap::encode(leases.clone(), || {
+                host.execute_inner(
+                    &q, &refs, &[], &signals, #[cfg(target_os = "macos")] water.as_mut(),
+                )
+            }) {
                 Ok(()) => {
-                    back.submitted(host, textures, ours, leases);
+                    let _selected = back.submitted(host, textures, ours, leases);
+                    #[cfg(target_os = "macos")]
+                    if let Some(water) = water {
+                        water.finish(_selected);
+                    }
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
                         let epoch = *gpu_epoch;
@@ -1105,6 +1117,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 }
                 Err(e) => {
+                    #[cfg(target_os = "macos")]
+                    if water.is_some() {
+                        frame_time::count(Metric::WaterPiecesRefused, 1);
+                    }
                     host.take_written();
                     stats.refused += 1;
                     tracing::warn!(error = %e, "a piece of title work was refused");

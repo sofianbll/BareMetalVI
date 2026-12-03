@@ -5461,6 +5461,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
+        self.execute_inner(queue, lists, waits, signals, #[cfg(target_os = "macos")] None)
+    }
+
+    pub(super) fn execute_inner(
+        &self,
+        queue: &B::Queue,
+        lists: &[&NativeList<B>],
+        waits: &[(&Rc<B::Fence>, u64)],
+        signals: &[(&B::Fence, u64)],
+        #[cfg(target_os = "macos")] domains: Option<&mut super::render_checks::WaterObservation>,
+    ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
@@ -5540,6 +5551,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
         let mut batch_check = self.batch_tables(lists);
+        #[cfg(target_os = "macos")]
+        let mut inline_check = super::render_checks::InlineCheck::enabled(lists.len());
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.
         let noted = lists.iter().any(|l| !l.notes.is_empty());
@@ -5603,6 +5616,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             match prepared {
                 Ok(p) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(check) = &mut inline_check {
+                        check.record(li, c, preps.len());
+                    }
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         #[cfg(target_os = "macos")]
@@ -6045,6 +6062,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             });
         }
+        #[cfg(target_os = "macos")]
+        if let Some(check) = inline_check {
+            check.compare(|index| &preps[index].root);
+        }
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]
         drop(build);
@@ -6054,14 +6075,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
+        let work = PassSubmission { waits: &gpu_waits, passes: &passes, signals };
+        #[cfg(target_os = "macos")]
+        let submitted = {
+            let needs_work_mark = !texture_writes.is_empty();
+            let proof = super::render_checks::parallel_proof(&passes, &cmd_barriers);
+            super::render_checks::observe_backend(domains, &work, needs_work_mark, || {
+                self.backend.submit_ready_passes(queue, &work, needs_work_mark, proof)
+            })
+        };
+        #[cfg(not(target_os = "macos"))]
+        let submitted = self.backend.submit_passes(queue, &work);
         #[cfg(target_os = "macos")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
             self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);

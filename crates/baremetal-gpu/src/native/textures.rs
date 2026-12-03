@@ -956,6 +956,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn water_only(&self) -> bool {
+        matches!(self.mode, BackMode::Water)
+    }
+
     /// The signal the next work of title queue `key` carries (`None` with copy-back off): in the
     /// work's own command buffer, so it does not hang on the order command buffers complete in.
     pub(super) fn next(&mut self, host: &NativeHost<B>, key: usize) -> Option<(Rc<B::Fence>, u64)> {
@@ -987,12 +992,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         &mut self, host: &NativeHost<B>, textures: &HashMap<usize, Tracked<B>>,
         signal: Option<(Rc<B::Fence>, u64)>,
         leases: Vec<baremetal_core::frame_overlap::Lease>,
-    ) {
+    ) -> Option<bool> {
         let written = host.take_written();
-        let Some((fence, value)) = signal else { return };
+        let (fence, value) = signal?;
         let pools = host.memory();
+        let mut incomplete = false;
         let targets: Vec<_> = written.into_iter().filter_map(|key| {
-            let t = textures.get(&key)?;
+            let Some(t) = textures.get(&key) else {
+                incomplete = true;
+                return None;
+            };
             let info = &t.info;
             if !self.mode.includes(info) {
                 return None;
@@ -1004,13 +1013,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
                 }
                 return None;
             }
-            pools.with_linear_mapping(info.memory as u64, info.size as u64, |_, _, mapped_at| {
+            let target = pools.with_linear_mapping(info.memory as u64, info.size as u64, |_, _, mapped_at| {
                 BackTarget { key, serial: t.serial, mapped_at }
-            })
+            });
+            incomplete |= target.is_none();
+            target
         }).collect();
-        if !targets.is_empty() {
+        let has_targets = !targets.is_empty();
+        if has_targets {
             self.pending.push((fence, value, targets, leases));
         }
+        (has_targets || !incomplete).then_some(has_targets)
     }
 }
 
