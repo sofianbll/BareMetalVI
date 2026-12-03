@@ -752,6 +752,18 @@ unsafe fn note_controller(ctrl: *mut AnyObject) {
     }
 }
 
+/// Whether a raw HID pad drove the pad at the last poll, so that its coming and going is logged once.
+static HID_PAD: AtomicBool = AtomicBool::new(false);
+
+fn note_hid_pad(on: bool) {
+    if HID_PAD.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(
+            on,
+            "controller: Switch-style HID pad, not listed by GameController"
+        );
+    }
+}
+
 /// Polls the active `GCController` (see `active_controller`) and updates
 /// `GameInput`. Releases controller state when no extended gamepad is
 /// connected.
@@ -761,9 +773,20 @@ unsafe fn poll_controller() {
         let ctrl = active_controller();
         note_controller(ctrl);
         if ctrl.is_null() {
-            baremetal_hle::modules::gameinput::release_live_pad();
+            // A Switch-style pad GameController does not list (no vendor id) is read as raw HID.
+            match crate::switch_pad::poll() {
+                Some(snapshot) => {
+                    note_hid_pad(true);
+                    baremetal_hle::modules::gameinput::set_live_pad(snapshot);
+                }
+                None => {
+                    note_hid_pad(false);
+                    baremetal_hle::modules::gameinput::release_live_pad();
+                }
+            }
             return;
         }
+        note_hid_pad(false);
         let gp: *mut AnyObject = msg_send![ctrl, extendedGamepad];
         baremetal_hle::modules::gameinput::set_live_pad(snapshot_of(gp));
     }

@@ -71,6 +71,8 @@ super::switches! {
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
+    PAD_NINTENDO_LAYOUT: Enum = "position", App, Experimental, Value,
+        "Switch-style pad face buttons: position (default) keeps Xbox places, label keeps Nintendo's A, B, X, Y";
     PAIRS: List = "unset", App, Deprecated, Value,
         "Comma list of <vertex>+<pixel> shader names: translate builds a pipeline for each pair (Windows host only)";
     PATCH_MASKED: List = "unset", App, Deprecated, Value,

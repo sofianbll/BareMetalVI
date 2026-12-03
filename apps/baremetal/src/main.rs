@@ -22,6 +22,8 @@ mod open_files;
 mod prebuild;
 mod run;
 mod shader;
+#[cfg(target_os = "macos")]
+mod switch_pad;
 #[cfg(windows)]
 mod translate;
 #[cfg(not(windows))]

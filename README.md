@@ -50,7 +50,7 @@ The percentages are our own estimates, not measurements. We update them when som
 - About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
 - The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
-- Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
+- Keyboard, Xbox, DualShock 4, DualSense and Switch Pro-style controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
 - The console profile (Series S or X) is picked from the Mac's memory and GPU cores (#764, #769, #772).
 - The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
@@ -161,6 +161,8 @@ Select an existing build or use **Settings → Builds** to build one. **Play** u
 | Z, C | Triggers |
 
 A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
+
+A licensed Switch Pro-style controller that macOS does not list as a game controller (it shows no vendor id) is read directly; Nintendo's own Pro Controller goes through macOS like the others. A directly read pad keeps the Xbox positions for its face buttons by default (bottom is A, right is B, left is X, top is Y), so the game's prompts match your thumbs; set `BAREMETAL_PAD_NINTENDO_LAYOUT=label` to keep Nintendo's letters instead. ZL and ZR are buttons on these pads, so the triggers read all or nothing.
 
 Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
 Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.

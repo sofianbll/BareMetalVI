@@ -30,6 +30,8 @@ fn main() {
             .define("BAREMETAL_EMBEDDED_SETTINGS", None)
             .flag("-fobjc-arc")
             .compile("launcher_settings");
+        println!("cargo:rerun-if-changed=src/switch_pad.m");
+        cc::Build::new().file("src/switch_pad.m").flag("-fobjc-arc").compile("switch_pad");
         println!("cargo:rerun-if-changed=src/console_gpu.m");
         cc::Build::new().file("src/console_gpu.m").flag("-fobjc-arc").compile("console_gpu");
         for framework in ["GameController", "IOKit", "ImageIO", "Metal", "UniformTypeIdentifiers"] {
