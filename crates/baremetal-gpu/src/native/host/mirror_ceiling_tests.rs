@@ -3,6 +3,33 @@ use super::{mirror_tests::Recording, *};
 use crate::descriptor::{View, record};
 
 #[test]
+fn trained_role_can_move_within_a_live_heap_but_is_neutral_after_overwrite_or_release() {
+    let host = NativeHost::new(Recording::default());
+    let heap = host.heap(HeapKind::Resource, 0x1000, 4).unwrap();
+    let binding = Binding { name: "test compute".into(), ..Binding::default() };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&Rc::new(super::super::list::ComputePso {
+        pso: (), threads: [1; 3], binding: Some(binding.clone()),
+    }));
+    list.set_compute_root_table(0, &heap, 1);
+    list.dispatch(1, 1, 1).unwrap();
+    let cmd = &list.cmds[0];
+    assert!(host.ceiling_shader(cmd, true).is_err());
+    let span = (heap.start, Rc::as_ptr(&heap).cast(), 0, 4);
+    host.ceiling_roles.remember(&binding, 0, span, host.batch_dependencies(), 12);
+    let Some(Cmd::Dispatch { root, .. }) = host.ceiling_shader(cmd, true).unwrap() else {
+        panic!("no substituted table");
+    };
+    assert!(matches!(&root[0], Some(Root::Table(bound, 0)) if Rc::ptr_eq(bound, &heap)));
+    host.ceiling_roles.touched(heap.start, 0);
+    assert!(host.ceiling_shader(cmd, true).is_err());
+    host.ceiling_roles.remember(&binding, 0, span, host.batch_dependencies(), 12);
+    host.drop_heap(heap.start);
+    assert!(host.ceiling_shader(cmd, true).is_err());
+}
+
+#[test]
 fn mirror_ceiling_reuses_only_a_seen_span_of_the_same_live_heap() {
     let mut host = NativeHost::new(Recording::default());
     host.cache_mirrors = true;

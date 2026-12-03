@@ -2876,6 +2876,9 @@ impl Metal {
                 Pass::Upscale(pass) => {
                     if gpu || drop_dispatches {
                         debug_plafond::skip_upscale(pass);
+                        if gpu && !drop_dispatches {
+                            frame_time::count(Metric::CeilingGpuPassesDiscarded, 1);
+                        }
                     } else {
                         self.encode_upscale(&cb, pass, order);
                     }
@@ -2910,6 +2913,9 @@ impl Metal {
                     }
                     if children_encoded {
                         frame_time::count(Metric::ParallelRenderEncoded, 1);
+                        if gpu {
+                            frame_time::count(Metric::CeilingGpuPassesDiscarded, 1);
+                        }
                         Ok(())
                     } else if fold_clears
                         && rp.draws.is_empty()
@@ -2933,7 +2939,7 @@ impl Metal {
                 Pass::ClearColorRects { target, color, rects } => {
                     // Include the scratch render and copies here, without timing them twice.
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
-                    self.encode_color_clear_rects(encode_cb, target, *color, rects, set_on_queue, encode_order, &mut attached_heaps)
+                    self.encode_color_clear_rects(encode_cb, target, *color, rects, set_on_queue, encode_order, &mut attached_heaps, plafond)
                 }
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
@@ -5614,6 +5620,9 @@ impl Metal {
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.end();
+        if gpu && !drop_dispatches {
+            frame_time::count(Metric::CeilingGpuPassesDiscarded, 1);
+        }
         Ok(())
     }
 
@@ -5626,6 +5635,7 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        plafond: Plafonds,
     ) -> Result<(), String> {
         let clip = |p, limit| usize::try_from(p).unwrap_or_default().min(limit);
         let (width, height) = (target.tex.width(), target.tex.height());
@@ -5682,7 +5692,7 @@ impl Metal {
             order,
             attached_heaps,
             None,
-            Plafonds::default(),
+            plafond,
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -6331,6 +6341,9 @@ impl Metal {
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.end();
+        if plafond.contains(Plafond::Gpu) {
+            frame_time::count(Metric::CeilingGpuPassesDiscarded, 1);
+        }
         Ok(())
     }
 }
