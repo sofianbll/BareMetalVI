@@ -17,7 +17,7 @@ impl Run<'_> {
     pub(super) fn record(&self, pools: &PoolTable, index: u32) -> Option<*const u8> {
         if index >= self.count
             || !std::ptr::eq(self.pools, pools)
-            || pools.generation() != self.generation
+            || !pools.generation_matches(self.generation)
         {
             return None;
         }

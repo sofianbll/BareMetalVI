@@ -432,6 +432,11 @@ impl PoolTable {
         self.generation_published()
     }
 
+    /// Validates a mapping proof at the same locked snapshot as a resolution.
+    pub(super) fn generation_matches(&self, expected: u64) -> bool {
+        self.lock().generation == expected
+    }
+
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
@@ -832,6 +837,8 @@ mod tests {
             let generation = t.generation();
             assert!(generation > previous);
             assert_eq!(generation, t.mappings().0);
+            assert!(t.generation_matches(generation));
+            assert!(!t.generation_matches(previous));
             generation
         };
         t.pool_created(&p);
