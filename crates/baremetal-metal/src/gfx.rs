@@ -4256,9 +4256,24 @@ impl Metal {
         scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
         side.raised.set(value);
         let done = side.done.clone();
+        // Same frame-time interval as a title command buffer: the second queue's GPU span joins
+        // the union (an invalid or late timestamp marks it incomplete, as for the first queue).
+        let committed = frame_time::enabled().then(|| {
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
+        });
+        let completed_commit = committed.clone();
         let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             // SAFETY: Metal passes the command buffer that completed.
             let b = unsafe { b.as_ref() };
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
+                frame_time::completed(
+                    submission,
+                    b.GPUStartTime(),
+                    b.GPUEndTime(),
+                    b.kernelStartTime(),
+                    b.kernelEndTime(),
+                );
+            }
             if let Some(e) = b.error() {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
@@ -4270,7 +4285,12 @@ impl Metal {
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+        }
         scb.commit();
+        drop(commit);
         self.side_moves.set(self.side_moves.get() + 1);
         frame_time::count(Metric::SidePasses, 1);
         Some((value, encoded))
