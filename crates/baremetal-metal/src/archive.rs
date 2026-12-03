@@ -1693,22 +1693,23 @@ mod tests {
         assert!(a1.pending.lock().unwrap().is_empty());
         assert!(a1.path.exists());
 
-        // Reload the converted metallib from a fresh temporary URL (as a second run does)
-        // and verify FailOnBinaryArchiveMiss hits on the reopened archive.
-        let l2 = crate::metal::load_library(&m.dev, &lib).unwrap();
-        let name2 = l2.functionNames().iter().next().unwrap();
-        let f2 = l2.newFunctionWithName(&name2).unwrap();
-        let d2 = MTLComputePipelineDescriptor::new();
-        d2.setComputeFunction(Some(&f2));
         let a2 = Archive::open_in(&m.dev, dir.path()).unwrap();
-        d2.setBinaryArchives(Some(&a2.changing.read().unwrap().list));
-        m.dev
-            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                &d2,
-                MTLPipelineOption::FailOnBinaryArchiveMiss,
-                None,
-            )
-            .expect("reopened archive should hit FailOnBinaryArchiveMiss");
+        // The reopened archive must hit with the same library loaded by URL or from bytes.
+        for split in [false, true] {
+            let l2 = crate::metal::load_compute_library(&m.dev, &lib, split).unwrap();
+            let name2 = l2.functionNames().iter().next().unwrap();
+            let f2 = l2.newFunctionWithName(&name2).unwrap();
+            let d2 = MTLComputePipelineDescriptor::new();
+            d2.setComputeFunction(Some(&f2));
+            d2.setBinaryArchives(Some(&a2.changing.read().unwrap().list));
+            m.dev
+                .newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &d2,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+                .expect("reopened archive should hit FailOnBinaryArchiveMiss");
+        }
     }
 
     /// Converted libraries, as a title's (every function is `main`): 8 compute pipelines and 8

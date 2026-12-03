@@ -712,7 +712,12 @@ impl Metal {
 
     /// What makes compute pipeline states: all of it may go to another thread.
     pub(crate) fn compiler(&self) -> Result<Compiler, String> {
-        Ok(Compiler { dev: self.dev.clone(), msc: self.msc.clone()?, archive: self.archive().cloned() })
+        Ok(Compiler {
+            dev: self.dev.clone(),
+            msc: self.msc.clone()?,
+            archive: self.archive().cloned(),
+            compute_library_data: self.split_compute.get().is_some(),
+        })
     }
 
     /// Registers the compiler's tickets before the title starts; the returned work may
@@ -722,7 +727,9 @@ impl Metal {
         shaders: Vec<(Vec<u8>, Option<RootLayout>)>,
         priority_limit: usize,
     ) -> Option<ComputeWarmup> {
-        let (split, warmup) = Split::new(self.compiler().ok()?, shaders, priority_limit);
+        let mut compiler = self.compiler().ok()?;
+        compiler.compute_library_data = true;
+        let (split, warmup) = Split::new(compiler, shaders, priority_limit);
         self.split_compute.set(split).ok()?;
         Some(warmup)
     }
@@ -803,9 +810,7 @@ impl Metal {
     }
 }
 
-/// A metallib image to a library. shortcut: it goes through a file (no dispatch_data here); one
-/// name per library, because Metal keeps libraries by URL. Use `newLibraryWithData` once dispatch2
-/// is a dependency.
+/// A metallib image to a library via a distinct URL: Metal keeps libraries by URL.
 pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
     {
         let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
@@ -819,6 +824,17 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
         crate::memory_trace::record(crate::memory_trace::Activity::Library);
         Ok(library)
     }
+}
+
+pub(crate) fn load_compute_library(dev: &Dev, lib: &[u8], split: bool) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+    if split {
+        let data = dispatch2::DispatchData::from_bytes(lib);
+        if let Ok(library) = dev.newLibraryWithData_error(&data) {
+            crate::memory_trace::record(crate::memory_trace::Activity::Library);
+            return Ok(library);
+        }
+    }
+    load_library(dev, lib)
 }
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -1054,6 +1070,7 @@ pub(crate) struct Compiler {
     pub(crate) dev: Dev,
     pub(crate) msc: std::sync::Arc<Msc>,
     pub(crate) archive: Option<std::sync::Arc<crate::archive::Archive>>,
+    compute_library_data: bool,
 }
 
 // SAFETY: Metal's devices may be used from any thread; the converter and the archive are `Sync`.
@@ -1078,7 +1095,7 @@ impl Compiler {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
         let (_, lib) = self.msc.convert_with(dxil, None, layout, false).map_err(|e| e.to_string())?;
-        let l = load_library(&self.dev, &lib)?;
+        let l = load_compute_library(&self.dev, &lib, self.compute_library_data)?;
         let name = l
             .functionNames()
             .iter()
@@ -1608,6 +1625,33 @@ mod tests {
             count: None,
             barrier_before: true,
         }
+    }
+
+    #[test]
+    fn split_metallib_loads_without_a_temp_file_and_dispatches_the_same_result() {
+        let Some(m) = backend() else { return };
+        let (_, lib) = m.msc().unwrap().convert(AFFINE, None).unwrap();
+        let mem = Mem::new(&m);
+        mem.set(0, |i| i as u32);
+        let queue = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let before = LIBRARIES.load(Ordering::Relaxed);
+
+        for (i, split) in [false, true].into_iter().enumerate() {
+            let library = load_compute_library(&m.dev, &lib, split).unwrap();
+            assert_eq!(LIBRARIES.load(Ordering::Relaxed) - before, 1, "only the URL path uses a file");
+            let name = library.functionNames().iter().next().unwrap();
+            let function = library.newFunctionWithName(&name).unwrap();
+            let pso = Pipeline(m.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), None);
+            let work = [step(&m, &pso, &mem, (0, i + 1), (5, 7))];
+            let value = i as u64 + 1;
+            m.submit(&queue, &Submission {
+                waits: &[], dispatches: &work, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(m.wait(&fence, value, 5000));
+            assert!((0..N).all(|j| mem.get(i + 1, j) == j as u32 * 5 + 7));
+        }
+        assert!(load_compute_library(&m.dev, b"not a metallib", true).is_err());
     }
 
     /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for
