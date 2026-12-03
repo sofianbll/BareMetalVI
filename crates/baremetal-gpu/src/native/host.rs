@@ -338,6 +338,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Released pools whose buffers and memory are kept until the work submitted before the host
     /// heard of the release has finished ([`Self::let_go_of_pools`]).
     held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
+    #[cfg(target_os = "macos")]
+    hold_indirect_retirement: Cell<bool>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<HashMap<usize, Res<Rc<B::Texture>>>>,
@@ -831,6 +833,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             new_aliases: Cell::default(),
             released: RefCell::default(),
             held_pools: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            hold_indirect_retirement: Cell::new(false),
             followed: Cell::new(0),
             maps: RefCell::default(),
             resources: RefCell::default(),
@@ -1759,6 +1763,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// entries and the residency set, which retain nothing, so unmapping a pool while a heap or
     /// queued command buffer still references it faults the GPU ("MMU interrupt", docs/hang-notes.md).
     fn let_go_of_pools(&self) {
+        #[cfg(target_os = "macos")]
+        if self.hold_indirect_retirement.get() {
+            return;
+        }
         let has_heaps = !self.heaps.borrow().is_empty();
         let followed = self.followed.get();
         let mut flushed_now = false;
@@ -5501,6 +5509,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let released = Timer::new(Metric::Released);
         self.let_go_of_pools();
+        #[cfg(target_os = "macos")]
+        let _indirect_lifetime = dynamic_prepare::hold_indirect_retirement(&self.hold_indirect_retirement);
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);

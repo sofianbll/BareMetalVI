@@ -1463,6 +1463,56 @@ fn a_device_mirror_skips_identical_records_but_writes_a_changed_record() {
     crate::descriptor::forget(key_b);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn dynamic_table_modes_mirror_a_raw_record_replaced_after_binding() {
+    const CHILD: &str = "TEST_DYNAMIC_MIRROR_MODE";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for (recipes, batch) in [("off", "off"), ("check", "off"), ("1", "off"), ("1", "check"), ("1", "1")] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["dynamic_table_modes_mirror_a_raw_record_replaced_after_binding", "--test-threads=1"])
+                .env(CHILD, recipes)
+                .env("BAREMETAL_RENDER_PARALLEL", "1")
+                .env("BAREMETAL_RENDER_PARALLEL_DYNAMIC_TABLES", recipes)
+                .env("BAREMETAL_RENDER_PARALLEL_DYNAMIC_BATCH", batch)
+                .env("BAREMETAL_RENDER_PARALLEL_DYNAMIC_BATCH_MIN", "16")
+                .env("BAREMETAL_TRACE_FORMATS", "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{recipes}/{batch}: {stdout}");
+        }
+        return;
+    };
+    const VA: u64 = 0x23_5400_0000;
+    let pool = PoolInfo { id: 92, base: 0x3500_0000, len: 65536, memory_entry: None };
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.fast_buffers, h.record_loads) = (true, true, true);
+    h.memory.mapped(VA as usize, pool.len, &pool, 0);
+    let mut slots = [[0u32; 8]; 16];
+    let mut staging = [0u32; 8];
+    let heap = h.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, slots.len()).unwrap();
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let raw = |address: u64| {
+        let mut res = [0; 14];
+        res[0] = 1;
+        let mut desc = [0; 16];
+        (desc[1], desc[6], desc[8], desc[10], desc[11]) =
+            (1, 8, 1, address as u32, (address >> 32) as u32);
+        crate::descriptor::View::Placed(false, res, desc)
+    };
+    for (run, offset) in [0, 256].into_iter().enumerate() {
+        crate::descriptor::record(staging.as_mut_ptr() as u64, raw(VA + offset as u64));
+        let record = record_at(staging.as_ptr() as u64);
+        assert_eq!(crate::descriptor::view_records().plain_buffer(record).is_some(), mode != "off");
+        slots.fill(staging); // the guest may copy a descriptor without calling the host
+        h.remirror_tables(&roots, None);
+        assert_eq!(h.backend.writes.get(), (run as u64 + 1) * 16);
+        assert_eq!(heap.heap.borrow()[&0], (pool.base + offset, 32));
+        assert_eq!(heap.heap.borrow()[&15], (pool.base + offset, 32));
+    }
+}
+
 #[test]
 fn placed_texture_stamps_follow_the_placement_key_and_keep_the_pool_generation() {
     let h = NativeHost::new(Recording::default());
@@ -4123,6 +4173,32 @@ fn invalidated_title_aliases_stay_held_in_held_pools_until_gpu_work_completes() 
     h.backend.work.set(Some((6, 5)));
     h.execute(&(), &[], &[], &[]).unwrap();
     assert!(alias_weak.upgrade().is_none(), "invalidated alias drops once work 5 completes");
+    assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_indirect_mapping_released_during_preparation_uses_the_post_commit_mark() {
+    let h = NativeHost::new(Recording::default());
+    const VA: usize = 0x23_5200_0000;
+    let pool = PoolInfo { id: 90, base: 0x3200_0000, len: 65536, memory_entry: None };
+    h.memory.pool_created(&pool);
+    h.memory.mapped(VA, pool.len, &pool, 0);
+    let _first_record = h.resolve(VA as u64, 16).unwrap();
+    h.backend.work.set(Some((5, 5)));
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
+    {
+        let _preparing = dynamic_prepare::RetirementGuard::new(&h.hold_indirect_retirement);
+        h.memory.pool_released(&pool);
+        h.forget_released();
+        assert!(crate::native::memory::LET_GO.with(|l| l.borrow().is_empty()));
+        h.backend.work.set(Some((6, 5)));
+    }
+    h.let_go_of_pools();
+    assert!(crate::native::memory::LET_GO.with(|l| l.borrow().is_empty()));
+    h.backend.work.set(Some((6, 6)));
+    h.let_go_of_pools();
+    h.let_go_of_pools();
     assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
 }
 

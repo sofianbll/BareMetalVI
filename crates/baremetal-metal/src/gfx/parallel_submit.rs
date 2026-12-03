@@ -13,8 +13,11 @@ pub(super) fn encode_isolated(
     proof: ParallelRenderProof,
 ) -> Result<bool, String> {
     let mode = config().children;
-    if mode == Mode::Off || metal.trace_fails || metal.pass_timing.is_some()
-        || metal.gate_stats.is_some() || !work.waits.is_empty()
+    if mode == Mode::Off
+        || metal.trace_fails
+        || metal.pass_timing.is_some()
+        || metal.gate_stats.is_some()
+        || !work.waits.is_empty()
     {
         return Ok(false);
     }
@@ -37,10 +40,17 @@ pub(super) fn encode_isolated(
     attachment.setStoreAction(MTLStoreAction::Store);
     if let Some([red, green, blue, alpha]) = color.clear {
         attachment.setLoadAction(MTLLoadAction::Clear);
-        attachment.setClearColor(MTLClearColor { red, green, blue, alpha });
+        attachment.setClearColor(MTLClearColor {
+            red,
+            green,
+            blue,
+            alpha,
+        });
     } else {
         attachment.setLoadAction(MTLLoadAction::Load);
     }
-    Ok(parallel_render::try_encode_children(cb, &desc, pass, proof, mode)?
-        == parallel_render::ParallelEncode::Encoded)
+    Ok(
+        parallel_render::try_encode_children(cb, &desc, pass, proof, mode)?
+            == parallel_render::ParallelEncode::Encoded,
+    )
 }
