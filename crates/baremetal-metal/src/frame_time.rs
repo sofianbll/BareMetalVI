@@ -207,6 +207,9 @@ metrics! {
     RpRepeatTargets => ("rp_repeat_targets", Count),
     TwinLookups => ("twin_lookups", Count),
     TwinMemoHits => ("twin_memo_hits", Count),
+    QueryResolves => ("query_resolves", Count),
+    OcclusionQueries => ("occlusion_queries", Count),
+    QueriesBegun => ("queries_begun", Count),
 }
 
 impl Metric {
