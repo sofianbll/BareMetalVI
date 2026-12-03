@@ -7,6 +7,8 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(target_os = "macos")]
+use crate::native::dynamic_tables::{PlainBuffer, PlainBuffers};
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -554,6 +556,8 @@ struct Views {
     free: Vec<u32>,
     #[cfg(target_os = "macos")]
     placed_index: Option<PlacedIndex>,
+    #[cfg(target_os = "macos")]
+    plain_buffers: PlainBuffers,
 }
 
 #[cfg(target_os = "macos")]
@@ -583,6 +587,8 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     #[cfg(target_os = "macos")]
     placed_index: None,
+    #[cfg(target_os = "macos")]
+    plain_buffers: PlainBuffers::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -683,6 +689,11 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
+    #[cfg(target_os = "macos")]
+    let dynamic_tables = {
+        use baremetal_core::switches::render_parallel::{Mode, config};
+        config().dynamic_tables != Mode::Off
+    };
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(target_os = "macos")]
     let mut compact_key = None;
@@ -736,19 +747,25 @@ pub(crate) fn record(handle: u64, view: View) {
     };
     let generation = views.list[i as usize].1;
     let words = [VIEW_TAG, i, generation];
+    #[cfg(target_os = "macos")]
+    let record = {
+        let mut record = [0u8; 12];
+        record[..4].copy_from_slice(&words[0].to_ne_bytes());
+        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
+        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        if dynamic_tables {
+            let Views { list, plain_buffers, .. } = &mut *views;
+            plain_buffers.remember(record, &list[i as usize].0);
+        }
+        record
+    };
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
-    {
-        let mut record = [0u8; 12];
-        record[..4].copy_from_slice(&words[0].to_ne_bytes());
-        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
-        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
-        crate::native::glue::mirror_created(handle, record, realize);
-    }
+    crate::native::glue::mirror_created(handle, record, realize);
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -860,6 +877,13 @@ thread_local! {
 }
 
 impl ViewRecords {
+    /// Recipe for the exact bytes read by the caller, including the record's generation.
+    /// Only object-free views are cached, so `forget` cannot retire their entries.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn plain_buffer(&self, record: [u8; 12]) -> Option<PlainBuffer> {
+        self.0.plain_buffers.get(record)
+    }
+
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
         let [tag, i, generation] = std::array::from_fn(|n| {
