@@ -187,6 +187,8 @@ super::switches! {
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ALPHA_TO_COVERAGE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16)";
+    AMBIENT_LIST_LOCAL: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 records work without an ambient role list-locally while ambient is on (#598, review by 2026-12-17)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,

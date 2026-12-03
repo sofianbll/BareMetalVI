@@ -348,14 +348,7 @@ pub(super) fn list_local() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let value = std::env::var("BAREMETAL_AMBIENT_LIST_LOCAL");
-        let on = value.as_deref() == Ok("1");
-        if !matches!(value, Err(std::env::VarError::NotPresent)) {
-            tracing::info!("BAREMETAL_AMBIENT_LIST_LOCAL={}", u8::from(on));
-        }
-        on
-    })
+    *ON.get_or_init(|| baremetal_core::switches::AMBIENT_LIST_LOCAL.on())
 }
 
 /// Whether a draw or dispatch of `pipeline` must be recorded under the title lock, where
