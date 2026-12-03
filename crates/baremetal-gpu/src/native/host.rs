@@ -278,6 +278,9 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+mod mirror_ceiling;
+#[cfg(test)]
+mod mirror_ceiling_tests;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
@@ -314,6 +317,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     descriptor_batch: descriptor_batch::Mode,
     table_clean: bool,
     clean_tables: table_clean::CleanTables,
+    frozen_tables: mirror_ceiling::FrozenTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
@@ -823,6 +827,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             descriptor_batch: descriptor_batch::Mode::from_switch(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             clean_tables: Default::default(),
+            frozen_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             #[cfg(target_os = "macos")]
@@ -2513,6 +2518,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title released the heap whose descriptors start at `start`.
     pub fn drop_heap(&self, start: u64) {
         self.clean_tables.invalidate(start, 0, usize::MAX);
+        self.frozen_tables.forget_heap(start);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start { h.records.set(super::list::Records::Released); }
@@ -3518,6 +3524,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        self.note_written_with_ceiling(root, binding, mirror_ceiling::active());
+    }
+
+    fn note_written_with_ceiling(
+        &self, root: &[Option<Root<B>>], binding: Option<&Binding>, freeze: bool,
+    ) {
         use crate::descriptor::View;
         let mut written = Vec::new();
         for (slot, r) in root.iter().enumerate() {
@@ -3536,8 +3548,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             // Plain loads where the heap's memory is known readable, as `remirror_tables` does:
             // no system call a table and dispatch.
-            let loaded = self.records_readable(h);
-            let records = if loaded {
+            let loaded = !freeze && self.records_readable(h);
+            let records = if loaded || freeze {
                 Vec::new()
             } else {
                 #[cfg(target_os = "macos")]
@@ -3555,7 +3567,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 _ => {}
             };
-            if loaded {
+            if freeze {
+                // Track the views handed to the GPU, not newer records it did not see.
+                let stamps = h.mirrored.borrow();
+                span.filter_map(|index| stamps.get(&index).map(|s| s.record))
+                    .for_each(note);
+            } else if loaded {
                 // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
                 span.for_each(|index| note(unsafe { record_loaded(h.start + index as u64 * step) }));
             } else {
@@ -3688,6 +3705,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         batch: Option<&descriptor_batch::Check>,
     ) {
+        self.remirror_tables_with_ceiling(root, binding, batch, mirror_ceiling::active());
+    }
+
+    fn remirror_tables_with_ceiling(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        batch: Option<&descriptor_batch::Check>,
+        freeze: bool,
+    ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -3724,10 +3751,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 used[*at..end].fill(frame);
             }
             let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
+            let pool_gen = if freeze {
+                self.memory.generation()
+            } else {
+                pool_gen
+            };
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            // Only unreported title stores are ignored. A changed mapping or resource always
+            // falls through, and explicit mirrors and pool retirement still run independently.
+            if freeze && live && self.frozen_tables.contains(table, dependencies) {
+                continue;
+            }
             if live && self.clean_tables.contains(table, dependencies) {
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
@@ -3870,7 +3907,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             if live && complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            }) {
+                self.clean_tables.mark(table, dependencies);
+                if freeze {
+                    self.frozen_tables.remember(table, dependencies);
+                }
+            }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let Some(from) = past_from {
@@ -5562,7 +5604,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
-        let mut batch_check = self.batch_tables(lists);
+        // The batch prepass reads the records before the ordered mirror can skip them.
+        let mut batch_check = if mirror_ceiling::active() {
+            descriptor_batch::Check::default()
+        } else {
+            self.batch_tables(lists)
+        };
         #[cfg(target_os = "macos")]
         let mut inline_check = super::render_checks::InlineCheck::enabled(lists.len());
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
