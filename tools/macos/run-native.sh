@@ -109,7 +109,11 @@ if (( relift )) || [[ ! -f "$lift/.inputs" ]]; then
     { echo "The lift failed: see the output above. Run again to continue (the lift is incremental)." >&2; exit 1; }
 fi
 export BAREMETAL_LIFT_DIR="$lift"
-app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
+# Only windowed runs need an application bundle (and its Game Mode registration).
+app_bin=$bin
+if [[ -z "${headless[0]:-}" ]]; then
+  app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
+fi
 
 mkdir -p runs || exit 1
 run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
