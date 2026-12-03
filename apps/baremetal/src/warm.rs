@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use baremetal_core::switches::{self, ValueEvidence};
 use baremetal_gpu::native::shaders::{self, PrewarmComputeShader};
 use baremetal_shader::HwStage;
 
@@ -471,8 +472,8 @@ pub fn before_title() {
     );
     let compiling = Instant::now();
     let shaders = compute.len();
-    let p = if baremetal_core::switches::PREWARM_SPLIT.on() {
-        // Translation workers finish out of order. Restore the observed first-bind order.
+    let p = if switches::PREWARM_SPLIT.on() {
+        // shortcut: restore the cross-run first-bind order; track a startup-only list if useful bindings are missed.
         let rank: std::collections::HashMap<_, _> =
             first.iter().enumerate().map(|(i, h)| (*h, i)).collect();
         compute.sort_by_key(|s| {
@@ -480,11 +481,16 @@ pub fn before_title() {
                 .copied()
                 .unwrap_or(usize::MAX)
         });
-        PROGRESS.start(2, shaders.min(SPLIT_PRIORITY), None);
+        let priority = switches::PREWARM_SPLIT_PRIORITY
+            .read_value(|raw| split_limit(raw, 64, u32::MAX)) as usize;
+        let budget_ms =
+            switches::PREWARM_SPLIT_BUDGET_MS.read_value(|raw| split_limit(raw, 12_000, 120_000));
+        tracing::info!(priority, budget_ms, "compute prewarm split limits");
+        PROGRESS.start(2, shaders.min(priority), None);
         baremetal_gpu::native::prepare_compute_split(
             compute,
-            SPLIT_PRIORITY,
-            SPLIT_BUDGET,
+            priority,
+            Duration::from_millis(budget_ms.into()),
             &PROGRESS.done,
         )
     } else {
@@ -506,10 +512,15 @@ pub fn before_title() {
     );
 }
 
-// shortcut: the existing bind list is a cross-run order, not a first-frame trace;
-// track a startup-specific list if benchmarks show the first binds miss useful work.
-const SPLIT_PRIORITY: usize = 64;
-const SPLIT_BUDGET: Duration = Duration::from_secs(12);
+fn split_limit(raw: Option<&str>, default: u32, max: u32) -> (u32, ValueEvidence) {
+    let Some(raw) = raw else {
+        return (default, ValueEvidence::Default(default.to_string()));
+    };
+    match raw.parse::<u32>() {
+        Ok(value) if value <= max => (value, ValueEvidence::Accepted(value.to_string())),
+        _ => (default, ValueEvidence::Fallback(default.to_string())),
+    }
+}
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
 /// Returns cached, newly translated, newly refused, damaged and cached refusals. When given the
@@ -619,6 +630,30 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_limits_keep_defaults_and_bound_startup() {
+        assert_eq!(
+            split_limit(None, 64, u32::MAX),
+            (64, ValueEvidence::Default("64".into()))
+        );
+        assert_eq!(
+            split_limit(Some("0"), 64, u32::MAX),
+            (0, ValueEvidence::Accepted("0".into()))
+        );
+        assert_eq!(
+            split_limit(Some("250"), 12_000, 120_000),
+            (250, ValueEvidence::Accepted("250".into()))
+        );
+        assert_eq!(
+            split_limit(Some("120001"), 12_000, 120_000),
+            (12_000, ValueEvidence::Fallback("12000".into()))
+        );
+        assert_eq!(
+            split_limit(Some("all"), 64, u32::MAX),
+            (64, ValueEvidence::Fallback("64".into()))
+        );
+    }
 
     /// A container a run kept is, after the warm-up, where the run looks for
     /// its translation; a second warm-up finds it there, and a damaged file
