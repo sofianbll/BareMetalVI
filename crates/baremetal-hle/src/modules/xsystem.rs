@@ -107,7 +107,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
-        form: text(baremetal_gpu::console::current().name()),
+        form: text(baremetal_gpu::console::profile().model()),
     };
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
@@ -130,15 +130,6 @@ static ANALYTICS_VTABLE: Methods<4> = Methods([
     analytics_info as *const (), // 0x18
 ]);
 
-/// What the title's code maps to each model's device type.
-pub(crate) fn console_mode(console: baremetal_gpu::console::Console) -> u32 {
-    use baremetal_gpu::console::Console;
-    match console {
-        Console::SeriesX => 0x64,
-        Console::SeriesS => 0x60,
-    }
-}
-
 /// The device type is not a runtime call: code linked into the title reads
 /// `ConsoleMode` from this key (`RegOpenKeyW`, `RegQueryValueExW`) and
 /// takes a missing value for a PC.
@@ -149,8 +140,6 @@ mod device_type {
     use std::ffi::c_void;
 
     use baremetal_gpu::console;
-
-    use super::console_mode;
 
     use crate::modules::files::host;
     use crate::{HleModule, hle_export};
@@ -257,7 +246,7 @@ mod device_type {
                 return MORE_DATA;
             }
             data.cast::<u32>()
-                .write_unaligned(console_mode(console::current()));
+                .write_unaligned(console::profile().mode());
         }
         tracing::debug!(console = console::current().name(), "device type read");
         SUCCESS
@@ -286,16 +275,12 @@ mod device_type {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use baremetal_gpu::console::Console;
-
         fn w(s: &str) -> Vec<u16> {
             s.encode_utf16().chain([0]).collect()
         }
 
         #[test]
         fn titles_read_the_chosen_model() {
-            assert_eq!(console_mode(Console::SeriesX), 0x64);
-            assert_eq!(console_mode(Console::SeriesS), 0x60);
             let mut key = std::ptr::null_mut();
             let path = w(&KEY.to_ascii_lowercase());
             assert_eq!(RegOpenKeyW(LOCAL_MACHINE, path.as_ptr(), &mut key), SUCCESS);
@@ -313,7 +298,7 @@ mod device_type {
             };
             assert_eq!(query(&mut value, &mut size, &mut kind), SUCCESS);
             assert_eq!((kind, size), (DWORD, 4));
-            assert_eq!(value, console_mode(console::current()));
+            assert_eq!(value, console::profile().mode());
             let mut small = 2;
             assert_eq!(query(&mut value, &mut small, &mut kind), MORE_DATA);
             assert_eq!(small, 4);

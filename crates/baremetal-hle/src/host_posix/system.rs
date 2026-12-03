@@ -815,7 +815,7 @@ pub extern "system" fn GetSystemInfo(out: *mut u8) {
 }
 
 pub extern "system" fn GlobalMemoryStatusEx(out: *mut u8) -> i32 {
-    let (fast, standard) = baremetal_gpu::console::current().title_memory();
+    let (fast, standard) = baremetal_gpu::console::profile().title_memory();
     let total = (fast + standard) as u64;
     // MEMORYSTATUSEX, 64 bytes.
     // SAFETY: the title's structure.
@@ -2748,9 +2748,7 @@ pub extern "system" fn RegQueryValueExW(
         if room < 4 {
             return ERROR_MORE_DATA;
         }
-        data.cast::<u32>().write_unaligned(crate::modules::xsystem::console_mode(
-            baremetal_gpu::console::current(),
-        ));
+        data.cast::<u32>().write_unaligned(baremetal_gpu::console::profile().mode());
     }
     0
 }
@@ -3654,7 +3652,7 @@ mod console_mode_tests {
             &mut size,
         );
         assert_eq!((got, kind, size), (0, 4, 4));
-        assert_eq!(value, crate::modules::xsystem::console_mode(baremetal_gpu::console::current()));
+        assert_eq!(value, baremetal_gpu::console::profile().mode());
     }
 }
 

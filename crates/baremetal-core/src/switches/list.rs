@@ -213,6 +213,8 @@ super::switches! {
         "Over the texture budget, also evicts textures heap entries still name once idle and retired on the GPU";
     CONSOLE_COMPUTE: Bool = "off", Gpu, Experimental, Number,
         "Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0";
+    CONSOLE_HYBRID: List = "off", Gpu, Diagnostic, Value,
+        "In Series X only, use Series S answers for comma-separated mode,model,memory,gpu,layout; ignores unknown words";
     CONSOLE_PIPELINES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COPIES_IN_VIDEO_MEMORY: Bool = "off", Gpu, Deprecated, SetNotZero,

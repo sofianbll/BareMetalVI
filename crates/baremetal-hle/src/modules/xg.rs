@@ -176,7 +176,7 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
             samples: desc.samples.max(1),
             swizzle,
         },
-        baremetal_gpu::console::current().texture_pipes(),
+        baremetal_gpu::console::profile().texture_pipes(),
     )
     .ok()?;
     // The layout struct has room for 15 mips.
