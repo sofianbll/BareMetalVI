@@ -478,15 +478,18 @@ fn start_timer() {
         .spawn(|| {
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
             let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
+            let poll = super::timer_wake::interval("BAREMETAL_TIMER_POLL_US", 1000, 50, 100_000, 1);
+            let fence_fallback = super::timer_wake::fence_fallback();
+            let _ = fence_wait_sleep();
             let completion_wake = idle_check && super::timer_wake::enabled();
             if completion_wake {
                 super::timer_wake::install();
             }
             loop {
                 if completion_wake {
-                    super::timer_wake::wait();
+                    super::timer_wake::wait(fence_fallback);
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::sleep(poll);
                 }
                 let pending = TIMER_PENDING.load(Ordering::Acquire);
                 if idle_check && !pending && !DEFERRED_ANY.load(Ordering::Acquire) {
@@ -935,12 +938,18 @@ pub(crate) fn fence_released(fence: This) {
     with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
 }
 
+fn fence_wait_sleep() -> std::time::Duration {
+    static SLEEP: OnceLock<std::time::Duration> = OnceLock::new();
+    *SLEEP.get_or_init(|| super::timer_wake::interval("BAREMETAL_FENCE_WAIT_SLEEP_US", 200, 50, 100_000, 1))
+}
+
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
 /// held work keeps moving while it waits. False after `timeout`.
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
     let _wait = Timer::counted(Metric::FenceWait, Metric::FenceWaits);
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
+    let sleep = fence_wait_sleep();
     loop {
         match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
             Some(true) => return true,
@@ -950,7 +959,7 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
         if start.elapsed() >= timeout {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        std::thread::sleep(sleep);
     }
 }
 

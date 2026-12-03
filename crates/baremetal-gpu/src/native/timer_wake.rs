@@ -100,17 +100,41 @@ pub(super) fn publish(pending: bool, polling: bool) -> bool {
     mode > MODE.swap(mode, Ordering::AcqRel)
 }
 
-fn delay(mode: u8) -> Duration {
-    // Keep a fallback for missed notifications, failed commands and fence rewinds.
-    Duration::from_millis(match mode {
-        POLL => 1,
-        FENCE => 8,
-        _ => 32,
-    })
+pub(super) fn interval(
+    setting: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+    unit_us: u64,
+) -> Duration {
+    let value = std::env::var(setting);
+    let effective = interval_value(value.as_deref().ok(), default, min, max);
+    if !matches!(value, Err(std::env::VarError::NotPresent)) {
+        tracing::info!("{setting}={effective}");
+    }
+    Duration::from_micros(effective * unit_us)
 }
 
-pub(super) fn wait() {
-    thread::park_timeout(delay(MODE.load(Ordering::Acquire)));
+fn interval_value(value: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).clamp(min, max)
+}
+
+pub(super) fn fence_fallback() -> Duration {
+    static DELAY: OnceLock<Duration> = OnceLock::new();
+    *DELAY.get_or_init(|| interval("BAREMETAL_TIMER_FENCE_FALLBACK_MS", 8, 1, 100, 1_000))
+}
+
+fn delay(mode: u8, fence_fallback: Duration) -> Duration {
+    // Keep a fallback for missed notifications, failed commands and fence rewinds.
+    match mode {
+        POLL => Duration::from_millis(1),
+        FENCE => fence_fallback,
+        _ => Duration::from_millis(32),
+    }
+}
+
+pub(super) fn wait(fence_fallback: Duration) {
+    thread::park_timeout(delay(MODE.load(Ordering::Acquire), fence_fallback));
 }
 
 /// Checking for a wedged queue can walk every fence and read title memory. Keep it off the
@@ -144,9 +168,19 @@ fn a_clear_stuck_scan_also_limits_the_next_check() {
 
 #[test]
 fn externally_written_values_keep_the_short_retry() {
-    assert_eq!(delay(POLL), Duration::from_millis(1));
-    assert_eq!(delay(FENCE), Duration::from_millis(8));
-    assert_eq!(delay(IDLE), Duration::from_millis(32));
+    let fallback = Duration::from_millis(25);
+    assert_eq!(delay(POLL, fallback), Duration::from_millis(1));
+    assert_eq!(delay(FENCE, fallback), fallback);
+    assert_eq!(delay(IDLE, fallback), Duration::from_millis(32));
+}
+
+#[test]
+fn timer_interval_uses_defaults_and_clamps_explicit_values() {
+    assert_eq!(interval_value(None, 1000, 50, 100_000), 1000);
+    assert_eq!(interval_value(Some("9"), 1000, 50, 100_000), 50);
+    assert_eq!(interval_value(Some("100001"), 200, 50, 100_000), 100_000);
+    assert_eq!(interval_value(Some("bad"), 200, 50, 100_000), 200);
+    assert_eq!(interval_value(Some("7"), 8, 1, 100), 7);
 }
 
 #[test]
