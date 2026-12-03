@@ -403,6 +403,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_HELD_PLAN: Bool = "off", Gpu, Experimental, Number,
+        "Index heap-reading commands in held segments per frame; reread their inputs (#128, review by 2026-12-17)", requires BAKE_SOURCES;
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
         "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,

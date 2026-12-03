@@ -493,6 +493,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     fences: HashMap<usize, Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
     #[cfg(target_os = "macos")]
+    pub(super) held_scan_plan: Option<super::textures::bake::HeldScanPlan<B>>,
+    #[cfg(target_os = "macos")]
     timer_pump_handoff: super::timer_wake::PumpHandoff,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
@@ -627,6 +629,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ghosts: HashMap::new(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
+            #[cfg(target_os = "macos")]
+            held_scan_plan: None,
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
             actions: HashMap::new(),

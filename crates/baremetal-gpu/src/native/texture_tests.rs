@@ -3843,6 +3843,268 @@ fn a_texture_given_up_is_back_for_the_draw_whose_table_names_it() {
     assert!(t.host.knows(gone));
 }
 
+#[test]
+fn held_plan_uploads_a_late_bindless_index_before_the_waiting_draw() {
+    use crate::native::list::{Binding, View};
+    use crate::native::textures::{bake::with_test_held_frame, prepare, switch};
+    use baremetal_backend::backend::{RootLayout, RootParam};
+    use baremetal_shader::{RootType, emit::UserData};
+    use std::rc::Rc;
+
+    let _bake = switch::force(switch::BAKE_SOURCES);
+    for (frame, fillers) in [(None, 0), (Some(1), 0), (Some(1), 128)] {
+        with_test_held_frame(frame, || {
+            let Some((mut t, pool)) = budget_title() else { return };
+            const INDEX: usize = 3;
+            const CBV: usize = 0x10000;
+            const VERTICES: usize = 0x20000;
+            let key = budget_texture(&mut t, &pool, 0, 0, 0x66);
+            t.set_texture_budget(1);
+            t.keep_to_budget();
+            t.set_texture_budget(0);
+            assert!(t.host.is_evicted(key));
+
+            let v = |x: f32, y: f32| [x, y, 0.5, 0.5, 1.0, 0.0, 0.0, 1.0];
+            pool.write(VERTICES, &[v(-0.5, -0.5), v(0.5, -0.5), v(0.0, 0.5)]);
+            pool.write(CBV, &[0u32; 4]);
+            let attrs = [
+                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+                VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+            ];
+            let layout = RootLayout {
+                params: vec![RootParam::Cbv { register: 0, space: 0 }],
+                bounds_checked: true,
+                static_samplers: vec![[0, 3, 3, 3, 0, 1, 1, 0, 0, f32::MAX.to_bits()]],
+            };
+            let pso = t.host.render_pipeline(&RenderPipelineDesc {
+                vs: &super::fixture("tri_vs"),
+                ps: Some(&super::fixture("heap_ps")),
+                ps_layout: Some(&layout),
+                attributes: &attrs,
+                streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+                color: &[Format::Rgba8Unorm],
+                cull: Cull::None,
+                ..Default::default()
+            }).unwrap();
+            let mut rt = TextureDesc::d2(Format::Rgba8Unorm, SAMPLED, SAMPLED);
+            rt.render_target = true;
+            let color = t.host.texture(&rt).unwrap();
+            let mut views = [0u32; 8 * (INDEX + 1)];
+            let start = views.as_mut_ptr() as u64;
+            let heap = t.host.heap(HeapKind::Resource, start, INDEX + 1).unwrap();
+            let mut srv = [0u32; 10];
+            (srv[0], srv[1], srv[5]) = (28, 4, 1);
+            crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start + INDEX as u64 * 32);
+
+            let mut draw = NativeList::default();
+            draw.set_render_targets(std::slice::from_ref(&color), None);
+            draw.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
+            draw.set_graphics_pipeline(&pso, Topology::Triangles);
+            draw.set_graphics_binding(Some(Rc::new(Binding {
+                dwords: 4,
+                user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
+                ps: Some(Rc::new(Binding { heap: true, views: vec![(1, View::Cbv)], ..Default::default() })),
+                ..Default::default()
+            })));
+            draw.set_heaps(Some(&heap), None);
+            draw.set_graphics_root_constants(0, &[0.5f32.to_bits()]);
+            draw.set_graphics_root_view(1, pool.va(CBV));
+            draw.set_vertex_buffer(0, pool.va(VERTICES));
+            draw.draw_instanced(3, 1, 0, 0).unwrap();
+
+            t.ensure_queue(1).unwrap();
+            t.ensure_queue(2).unwrap();
+            t.wait_queue(1, 11, 0, 1);
+            let padding = (0..fillers).map(|_| {
+                let mut l = NativeList::default();
+                l.barrier();
+                (l, vec![])
+            });
+            t.submit_synced(1, padding.chain([(draw, vec![])]).collect());
+            t.signal_queue(1, 12, 0, 1);
+            t.keep_heap_draw_sources(std::iter::empty());
+            assert_eq!(heap.shows_at(INDEX), None, "the first scan sees only zero padding");
+            assert_eq!(t.fence_value(12, 0), 0);
+
+            // A plain store, not a descriptor call; keep_named has no table for this index.
+            pool.write(CBV, &[INDEX as u32]);
+            let mut other = NativeList::default();
+            other.barrier();
+            assert!(t.names_wanted(), "the texture is still evicted");
+            let named = t.keep_named(std::iter::once(&other));
+            assert!(!named.contains(&key));
+            t.keep_heap_draw_sources(std::iter::once(&other));
+            assert_eq!(heap.shows_at(INDEX), Some(key), "the rescan restores the bindless entry ({frame:?}, {fillers:?})");
+            assert_eq!(t.host.entry_mirror_status(&heap, INDEX, Some(key)).1, "mir=ok");
+            let prepared = prepare(&t.dirty_jobs());
+            t.sync_apply(prepared);
+            t.submit_synced(2, vec![(other, vec![])]);
+            t.let_named_go(named);
+            assert_eq!(t.uploads_of(key), 1, "first upload while the draw is still held");
+            assert_eq!(t.fence_value(12, 0), 0);
+
+            let late = crate::resource::test_texture_at(pool.va(0x4000), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+            let late_key = late as usize;
+            let info = crate::resource::texture_info(late).unwrap();
+            pool.write(0x4000, &vec![0x33u8; info.size]);
+            let size = info.size;
+            t.texture_created(late_key, info);
+            crate::descriptor::create_srv(std::ptr::null(), late, &srv, start + (INDEX - 1) as u64 * 32);
+            pool.write(CBV, &[(INDEX - 1) as u32]);
+            if !baremetal_core::switches::TRACE_TEXTURE_SYNC.is_set() {
+                assert!(!t.names_wanted(), "no budget or eviction work for the late texture");
+            }
+            let raw = crate::list::test_list(false, std::ptr::null());
+            crate::list::native(raw).lock().unwrap().list.barrier();
+            super::super::list_local::keep_heap_draw_sources_for_lists(&mut t, &[raw]);
+            slot::<extern "system" fn(This) -> u32>(raw, 0x10)(raw);
+            assert_eq!(heap.shows_at(INDEX - 1), Some(late_key), "the list-local entry also scans held work");
+            let jobs = t.dirty_jobs();
+            assert_eq!(jobs.iter().map(|j| j.key).collect::<Vec<_>>(), [late_key]);
+            t.sync_apply(prepare(&jobs));
+            assert_eq!(t.uploads_of(late_key), 1);
+
+            let wait = |t: &mut glue::MetalTitle, fence| {
+                let start = std::time::Instant::now();
+                while !t.try_wait(fence, 0, 1) {
+                    assert!(start.elapsed().as_secs() < 10, "GPU work did not complete");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            pool.write(0x4000, &vec![0x88u8; size]);
+            let stale = prepare(&t.jobs(vec![late_key]));
+            let mut copy = NativeList::default();
+            let src = t.texture_of(key).unwrap();
+            let dst = t.texture_of(late_key).unwrap();
+            copy.copy_texture_region(&src, 0, 0, [0; 3], [16, 16, 1], &dst, 0, 0, [0; 3]);
+            t.gpu_written(late_key);
+            t.submit_synced(2, vec![(copy, vec![])]);
+            t.signal_queue(2, 13, 0, 1);
+            wait(&mut t, 13);
+            super::super::list_local::keep_heap_draw_sources_for_lists(&mut t, &[]);
+            t.sync_apply(stale);
+            assert_eq!(t.uploads_of(late_key), 1, "the prepared CPU upload must not clobber the GPU copy");
+
+            t.signal_cpu(11, 0, 1);
+            wait(&mut t, 12);
+            let mut pixels = [0; SAMPLED * SAMPLED * 4];
+            t.host.backend.read_texture(&color, 0, 0, &mut pixels, SAMPLED * 4, 0);
+            assert_eq!(pixels[(8 * SAMPLED + 8) * 4..][..4], [0x66, 0, 0, 0x66]);
+            slot::<extern "system" fn(This) -> u32>(late, 0x10)(late);
+            slot::<extern "system" fn(This) -> u32>(key as This, 0x10)(key as This);
+        });
+    }
+}
+
+#[test]
+fn held_plan_rereads_remapped_indices_and_syncs_only_the_current_texture() {
+    use crate::descriptor::View;
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::{Binding, ComputePso, StageHeapAccess};
+    use crate::native::textures::{bake::with_test_held_frame, prepare, read_probes, switch};
+    use std::rc::Rc;
+
+    let _bake = switch::force(switch::BAKE_SOURCES);
+    let mut texels = [[0x45u8; 4096], [0x87u8; 4096]];
+    let resources = texels.each_mut().map(|pixels| {
+        crate::resource::test_texture_at(pixels.as_mut_ptr() as u64, (16, 16), 1, 28, Swizzle::LINEAR.0, 0)
+    });
+    let keys = resources.map(|r| r as usize);
+    let info = resources.map(|r| crate::resource::texture_info(r).unwrap());
+    let run = |frame| with_test_held_frame(frame, || {
+        let mut t = Title::new(Recording::default(), Default::default());
+        let pools = t.host.memory();
+        let index_pages = [[3u32; 1024], [5u32; 1024]];
+        let page = |i: usize| PoolInfo {
+            id: i + 1,
+            base: index_pages[i].as_ptr() as usize,
+            len: 4096,
+            memory_entry: None,
+        };
+        let cbv = 0x1_0000usize;
+        pools.pool_created(&page(0));
+        pools.pool_created(&page(1));
+
+        let mut records = [0u32; 8 * 8];
+        let address = records.as_mut_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, address, 8).unwrap();
+        for (i, index) in [3, 5].into_iter().enumerate() {
+            t.texture_created(keys[i], info[i].clone());
+            crate::descriptor::record(address + index * 32, View::Shader(keys[i], None));
+        }
+        let mut list = NativeList::default();
+        list.barrier();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded: vec![] }),
+            views: vec![(0, crate::native::list::View::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_view(0, cbv as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding { heap: true, ..Default::default() }),
+        }));
+        list.set_compute_root_constants(0, &[7]);
+        list.dispatch(1, 1, 1).unwrap();
+        t.wait_queue(1, 2, 0, 1);
+        t.submit_synced(1, vec![(list, vec![])]);
+        t.keep_heap_draw_sources(std::iter::empty());
+        assert_eq!(heap.shows_at(3), None, "the first scan cannot read the CBV");
+        pools.mapped(cbv, 4096, &page(0), 0);
+        t.keep_heap_draw_sources(std::iter::empty());
+        let (mut jobs, probes) = t.probe_jobs_for_frame(1);
+        jobs.extend(t.apply_probes(read_probes(probes)));
+        assert_eq!(jobs.iter().map(|j| j.key).collect::<Vec<_>>(), [keys[0]]);
+        t.sync_apply(prepare(&jobs));
+        let first = t.host.backend.take_texture_uploads();
+        assert_eq!(first, [(1, 0, 0, false)]);
+        assert_eq!(heap.shows_at(3), Some(keys[0]));
+        assert_eq!(heap.shows_at(5), None);
+
+        pools.mapped(cbv, 4096, &page(1), 0);
+        t.keep_heap_draw_sources(std::iter::empty());
+        let jobs = t.dirty_jobs();
+        assert_eq!(jobs.iter().map(|j| j.key).collect::<Vec<_>>(), [keys[1]]);
+        let superseded = prepare(&jobs);
+        let old_version = t.host.version_of(keys[1]);
+        t.host.release_resource(keys[1]);
+        t.texture_released(keys[1]);
+        t.texture_created(keys[1], info[1].clone());
+        t.keep_heap_draw_sources(std::iter::empty());
+        assert_eq!(heap.shows_at(5), Some(keys[1]));
+        let new_version = t.host.version_of(keys[1]);
+        assert!(new_version > old_version);
+        assert_eq!(t.host.entry_mirror_status(&heap, 5, Some(keys[1])).1, "mir=ok");
+        t.sync_apply(superseded);
+        assert!(t.host.backend.take_texture_uploads().is_empty(), "old creation must not upload");
+        let jobs = t.dirty_jobs();
+        assert_eq!(jobs.iter().map(|j| j.key).collect::<Vec<_>>(), [keys[1]]);
+        t.sync_apply(prepare(&jobs));
+        let second = t.host.backend.take_texture_uploads();
+        assert_eq!(second, [(3, 0, 0, false)]);
+
+        let prepared = prepare(&t.jobs(vec![keys[1]]));
+        t.host.note_written_key_for_test(keys[1]);
+        for key in t.host.take_gpu_written() {
+            t.gpu_written(key);
+        }
+        t.keep_heap_draw_sources(std::iter::empty());
+        t.sync_apply(prepared);
+        assert!(t.jobs(vec![keys[1]]).is_empty(), "the texture now belongs to the GPU");
+        assert!(t.host.backend.take_texture_uploads().is_empty());
+        (first, second, old_version, new_version, heap.shows_at(3), heap.shows_at(5))
+    });
+    assert_eq!(run(None), run(Some(1)));
+    for r in resources {
+        slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+    }
+}
+
 /// Over the texture budget, a texture no entry the host mirrored shows, which the table of a draw
 /// in the submission names through a record the title stored with plain stores, is not given up
 /// at that submission's sync, under the draw.

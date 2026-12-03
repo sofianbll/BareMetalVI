@@ -35,7 +35,7 @@ use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
@@ -93,6 +93,86 @@ impl Work {
 
 /// Nanoseconds spent scanning and reviving heap-indexed draw sources.
 pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
+
+const HELD_PLAN_SEGMENTS: usize = 128;
+const HELD_PLAN_POSITIONS: usize = 16_384;
+
+/// A selection of commands, never of the textures their mutable inputs name.
+pub(crate) struct HeldScanPlan<B: PresentBackend + DescriptorBackend> {
+    frame: u64,
+    entries: HashMap<*const NativeList<B>, (Weak<NativeList<B>>, Vec<usize>), FxBuild>,
+    positions: usize,
+}
+
+impl<B: PresentBackend + DescriptorBackend> HeldScanPlan<B> {
+    fn scan<const TRACE: bool>(&mut self, title: &Title<B>, scan: &mut HeapDrawScan<B>) -> usize {
+        let mut skipped = 0;
+        for list in title.held.segments() {
+            self.visit::<TRACE>(title, scan, list, &mut skipped);
+        }
+        skipped
+    }
+
+    fn visit<const TRACE: bool>(
+        &mut self,
+        title: &Title<B>,
+        scan: &mut HeapDrawScan<B>,
+        list: &Rc<NativeList<B>>,
+        skipped: &mut usize,
+    ) {
+        let key = Rc::as_ptr(list);
+        if let Some((identity, positions)) = self.entries.get(&key) {
+            // The Weak keeps the allocation address unique. Collected positions are increasing.
+            if identity.as_ptr() == key && positions.last().is_none_or(|&i| i < list.cmds.len()) {
+                for &i in positions {
+                    scan.visit_native_command(title, &list.cmds[i]);
+                }
+                if TRACE {
+                    *skipped += list.cmds.len() - positions.len();
+                }
+                return;
+            }
+        } else if self.entries.len() < HELD_PLAN_SEGMENTS {
+            let remaining = HELD_PLAN_POSITIONS - self.positions;
+            let mut positions = Some(Vec::new());
+            for (i, cmd) in list.cmds.iter().enumerate() {
+                if scan.visit_native_command(title, cmd) && let Some(p) = &mut positions {
+                    if p.len() == remaining || p.try_reserve(1).is_err() {
+                        positions = None;
+                    } else {
+                        p.push(i);
+                    }
+                }
+            }
+            if let Some(p) = positions
+                && p.len() < list.cmds.len()
+                && self.entries.try_reserve(1).is_ok()
+            {
+                self.positions += p.len();
+                self.entries.insert(key, (Rc::downgrade(list), p));
+            }
+            return;
+        }
+        scan.visit_native_list(title, list);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HELD_FRAME: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_held_frame<T>(frame: Option<u64>, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Option<u64>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HELD_FRAME.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_HELD_FRAME.replace(Some(frame)));
+    run()
+}
 
 /// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -379,10 +459,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         heap: &Rc<NativeHeap<B>>,
         roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
         draw_record: Option<u64>,
-    ) where
+    ) -> bool
+    where
         B: 'a,
     {
-        self.visit(title, b, heap, roots, draw_record, Work::Draws);
+        self.visit(title, b, heap, roots, draw_record, Work::Draws)
     }
 
     /// [`Self::visit_draw`] for a compute dispatch: `b` is its pipeline's binding and `roots`
@@ -394,10 +475,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         heap: &Rc<NativeHeap<B>>,
         roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
         record: Option<u64>,
-    ) where
+    ) -> bool
+    where
         B: 'a,
     {
-        self.visit(title, b, heap, roots, record, Work::Dispatches);
+        self.visit(title, b, heap, roots, record, Work::Dispatches)
     }
 
     fn visit<'a>(
@@ -408,11 +490,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
         draw_record: Option<u64>,
         work: Work,
-    ) where
+    ) -> bool
+    where
         B: 'a,
     {
         if !is_heap_draw(b) {
-            return;
+            return false;
         }
         if self.since.is_none() {
             self.since = Some(std::time::Instant::now());
@@ -541,6 +624,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 _ => {}
             }
         }
+        true
     }
 
     /// The candidate indices found so far, sorted, and the buffers read for them (address and
@@ -561,33 +645,78 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
-            match cmd {
-                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
-                    self.visit_draw(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
-                        *indirect,
-                    );
-                }
-                Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
-                    let Some(b) = &pso.binding else { continue };
-                    self.visit_dispatch(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
-                        *indirect,
-                    );
-                }
-                _ => {}
+            self.visit_native_command(title, cmd);
+        }
+    }
+
+    fn visit_native_command(&mut self, title: &Title<B>, cmd: &Cmd<B>) -> bool {
+        match cmd {
+            Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
+                self.visit_draw(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
+                    *indirect,
+                )
             }
+            Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
+                let Some(b) = &pso.binding else { return false };
+                self.visit_dispatch(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
+                    *indirect,
+                )
+            }
+            _ => false,
         }
     }
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    pub(crate) fn visit_held_heap_draw_sources(&mut self, scan: &mut HeapDrawScan<B>) {
+        use baremetal_core::{switch_on, switches};
+        let frame = || switch_on!(switches::TEXTURE_HELD_PLAN).then(crate::frame::current);
+        #[cfg(test)]
+        let frame = || TEST_HELD_FRAME.get().unwrap_or_else(frame);
+        if let Some(frame) = frame() {
+            if frame != 0 {
+                let mut plan = self.held_scan_plan.take().unwrap_or_else(|| HeldScanPlan {
+                    frame,
+                    entries: HashMap::default(),
+                    positions: 0,
+                });
+                if plan.frame != frame {
+                    plan.frame = frame;
+                    plan.entries.clear();
+                    plan.positions = 0;
+                }
+                if switch_on!(switches::TRACE_TEXTURE_SYNC) {
+                    let skipped = plan.scan::<true>(self, scan);
+                    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                    if skipped != 0 {
+                        let before = SKIPPED.fetch_add(skipped as u64, Relaxed);
+                        let after = before + skipped as u64;
+                        if before.leading_zeros() != after.leading_zeros() {
+                            tracing::info!(held_plan_skipped = after, "held texture scan commands skipped (cumulative)");
+                        }
+                    }
+                } else {
+                    plan.scan::<false>(self, scan);
+                }
+                self.held_scan_plan = Some(plan);
+                return;
+            }
+            self.held_scan_plan = None;
+        }
+        let held: Vec<_> = self.held.segments().cloned().collect();
+        for list in &held {
+            scan.visit_native_list(self, list);
+        }
+    }
+
     pub(crate) fn finish_heap_draw_scan(&mut self, scan: HeapDrawScan<B>) {
         let Some(since) = scan.since else { return };
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
@@ -615,10 +744,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for list in lists {
             scan.visit_native_list(self, list);
         }
-        let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
-        for list in &held {
-            scan.visit_native_list(self, list);
-        }
+        self.visit_held_heap_draw_sources(&mut scan);
         self.finish_heap_draw_scan(scan);
     }
 
@@ -1159,6 +1285,183 @@ fn should_log_named_draw(name: &str, frame: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::{ComputePso, StageHeapAccess};
+
+    fn scan_dispatch(list: &mut NativeList<Recording>, heap: &Rc<NativeHeap<Recording>>, index: u32) {
+        list.set_heaps(Some(heap), None);
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding { heap: true, ..Default::default() }),
+        }));
+        list.set_compute_root_constants(0, &[index]);
+        list.dispatch(1, 1, 1).unwrap();
+    }
+
+    #[test]
+    fn held_plan_keeps_only_the_allocation_identity() {
+        use crate::hold::Item;
+        use baremetal_core::switches::TEXTURE_HELD_PLAN;
+        let _bake = super::super::switch::force(super::super::switch::BAKE_SOURCES);
+        assert!(!TEXTURE_HELD_PLAN.on_for(None));
+        assert!(!TEXTURE_HELD_PLAN.on_for(Some("0".as_ref())));
+        assert_eq!(crate::frame::wait(std::ptr::null_mut(), 0, 1000, std::ptr::null(), 0, std::ptr::null_mut()), 0);
+        let mut title = Title::new(Recording::default(), Default::default());
+        let mut list = NativeList::default();
+        list.barrier();
+        let list = Rc::new(list);
+        title.held.push(1, Item::Segment(list.clone(), Vec::new()));
+        title.keep_heap_draw_sources(std::iter::empty());
+        let enabled = TEXTURE_HELD_PLAN.on();
+        assert_eq!(Rc::strong_count(&list), 2);
+        assert_eq!(Rc::weak_count(&list), usize::from(enabled), "only the opt-in caches a valid empty plan");
+        assert_eq!(title.held_scan_plan.is_some(), enabled);
+    }
+
+    #[test]
+    fn held_plan_matches_order_and_only_revisits_live_snapshots() {
+        let mut t = Title::new(Recording::default(), Default::default());
+        let records = [0u32; 8 * 8];
+        let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, 8).unwrap();
+        let mut list = NativeList::default();
+        list.barrier();
+        scan_dispatch(&mut list, &heap, 6);
+        list.set_graphics_pipeline(&Rc::new(()), baremetal_backend::resources::Topology::Triangles);
+        list.set_graphics_root_constants(0, &[4, 2]);
+        list.draw_instanced(3, 1, 0, 0).unwrap(); // no binding
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded: vec![] }),
+            ..Default::default()
+        })));
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.barrier();
+        scan_dispatch(&mut list, &heap, 1);
+        let mut current = NativeList::default();
+        scan_dispatch(&mut current, &heap, 7);
+        t.wait_queue(1, 2, 0, 1);
+        t.submit_synced(1, vec![(list.snapshot(), vec![])]);
+        let old = Rc::downgrade(t.held.segments().next().unwrap());
+        let run = |t: &mut Title<Recording>, frame| {
+            let mut scan = HeapDrawScan::new(t.host.memory());
+            scan.visit_native_list(t, &current);
+            with_test_held_frame(frame, || t.visit_held_heap_draw_sources(&mut scan));
+            let indices = |p: ScanPart<Recording>| p.by_heap.get(&heap.start).map(|e| e.1.clone()).unwrap_or_default();
+            (indices(scan.draws), indices(scan.dispatches))
+        };
+        let expected = (vec![4, 2], vec![7, 6, 1]);
+        assert_eq!(run(&mut t, None), expected);
+        assert_eq!(run(&mut t, Some(0)), expected);
+        assert!(t.held_scan_plan.is_none(), "no plan before the first frame");
+        assert_eq!(run(&mut t, Some(1)), expected);
+        assert_eq!(run(&mut t, Some(1)), expected);
+        let plan = t.held_scan_plan.as_ref().unwrap();
+        assert_eq!(plan.entries[&old.as_ptr()].1, [1, 3, 5]);
+
+        list.reset();
+        scan_dispatch(&mut list, &heap, 3);
+        list.barrier();
+        t.wait_queue(3, 4, 0, 1);
+        t.submit_synced(3, vec![(list.snapshot(), vec![])]);
+        let new = Rc::downgrade(t.held.segments().last().unwrap());
+        assert!(!Weak::ptr_eq(&old, &new));
+        assert_eq!(run(&mut t, Some(1)), (vec![4, 2], vec![7, 6, 1, 3]));
+        t.signal_cpu(2, 0, 1);
+        assert!(old.upgrade().is_none(), "an index must not retain a retired list");
+        assert_eq!(run(&mut t, Some(1)), (vec![], vec![7, 3]));
+        assert_eq!(run(&mut t, Some(2)), (vec![], vec![7, 3]));
+        let plan = t.held_scan_plan.as_ref().unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[&new.as_ptr()].1, [0]);
+    }
+
+    #[test]
+    fn held_plan_rejects_bad_identity_bounds_and_partial_indices() {
+        let t = Title::new(Recording::default(), Default::default());
+        let records = [0u32; 8 * 4];
+        let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, 4).unwrap();
+        let mut list = NativeList::default();
+        scan_dispatch(&mut list, &heap, 3);
+        scan_dispatch(&mut list, &heap, 1);
+        list.barrier();
+        let list = Rc::new(list);
+        let key = Rc::as_ptr(&list);
+        let mut plan = HeldScanPlan { frame: 1, entries: HashMap::default(), positions: HELD_PLAN_POSITIONS - 1 };
+        let run = |p: &mut HeldScanPlan<Recording>, list: &Rc<NativeList<Recording>>| {
+            let mut scan = HeapDrawScan::new(t.host.memory());
+            let mut skipped = 0;
+            p.visit::<true>(&t, &mut scan, list, &mut skipped);
+            let e = &scan.dispatches.by_heap[&heap.start];
+            assert_eq!(e.1, [3, 1]);
+            assert_eq!(e.3, 2, "each command is visited just once");
+            skipped
+        };
+        assert_eq!(run(&mut plan, &list), 0);
+        assert!(!plan.entries.contains_key(&key), "no partial plan when the positions fill up");
+        for bad in [(Weak::new(), vec![1]), (Rc::downgrade(&list), vec![0, list.cmds.len()])] {
+            plan.entries.insert(key, bad);
+            assert_eq!(run(&mut plan, &list), 0);
+        }
+        plan.entries.clear();
+        plan.positions = 0;
+        assert_eq!(run(&mut plan, &list), 0);
+        assert_eq!(run(&mut plan, &list), 1, "only a hit counts the skipped barrier");
+        let mut all = NativeList::default();
+        scan_dispatch(&mut all, &heap, 3);
+        scan_dispatch(&mut all, &heap, 1);
+        let all = Rc::new(all);
+        assert_eq!(run(&mut plan, &all), 0);
+        assert!(!plan.entries.contains_key(&Rc::as_ptr(&all)), "nothing to skip");
+    }
+
+    #[test]
+    #[ignore = "synthetic held-scan benchmark"]
+    fn held_plan_scan_cost() {
+        use crate::hold::Item;
+        use std::{hint::black_box, time::Instant};
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let records = [0u32; 8 * 4];
+        let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, 4).unwrap();
+        for _ in 0..16 {
+            let mut list = NativeList::default();
+            for i in 0..512 {
+                if i % 64 == 0 {
+                    scan_dispatch(&mut list, &heap, 3);
+                } else {
+                    list.barrier();
+                }
+            }
+            t.held.push(1, Item::Segment(Rc::new(list), vec![]));
+        }
+        let measure = |t: &mut Title<Recording>, revisits, indexed: bool| {
+            t.held_scan_plan = None;
+            let start = Instant::now();
+            for frame in 1..=128 {
+                with_test_held_frame(indexed.then_some(frame), || {
+                    for _ in 0..revisits {
+                        let mut scan = HeapDrawScan::new(t.host.memory());
+                        t.visit_held_heap_draw_sources(&mut scan);
+                        black_box(scan);
+                    }
+                });
+            }
+            start.elapsed().as_nanos() / 128
+        };
+        for scans in [1, 8] {
+            let mut full = Vec::new();
+            let mut indexed = Vec::new();
+            for reverse in [false, true, true, false, false, true, true, false] {
+                for on in [reverse, !reverse] {
+                    let ns = measure(&mut t, scans, on);
+                    if on { indexed.push(ns); } else { full.push(ns); }
+                }
+            }
+            full.sort_unstable();
+            indexed.sort_unstable();
+            eprintln!("{scans} scans/frame, ns/frame: full={full:?}, indexed={indexed:?}");
+        }
+    }
 
     /// The span's mask answers as the list of bounded accesses does for every offset inside the
     /// span, below 64 and past it (#345: the bake scan asks it of most of a table's records).
