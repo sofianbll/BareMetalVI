@@ -1,7 +1,8 @@
 //! Effective submission modes, read once before the title starts.
 
 use super::{
-    RENDER_PARALLEL, RENDER_PARALLEL_CHILDREN, RENDER_PARALLEL_DOMAINS, RENDER_PARALLEL_PREP,
+    RENDER_PARALLEL, RENDER_PARALLEL_CHILDREN, RENDER_PARALLEL_DOMAINS,
+    RENDER_PARALLEL_DYNAMIC_TABLES, RENDER_PARALLEL_INDIRECT_RUN, RENDER_PARALLEL_PREP,
     RENDER_PARALLEL_WORKER, ValueEvidence,
 };
 use std::sync::OnceLock;
@@ -19,6 +20,8 @@ pub struct Config {
     pub children: Mode,
     pub prep: Mode,
     pub domains: Mode,
+    pub dynamic_tables: Mode,
+    pub indirect_run: Mode,
 }
 
 pub fn config() -> &'static Config {
@@ -31,6 +34,8 @@ pub fn config() -> &'static Config {
             children: RENDER_PARALLEL_CHILDREN.read_value(|raw| parse(raw, master)),
             prep: RENDER_PARALLEL_PREP.read_value(|raw| parse(raw, check_cap)),
             domains: RENDER_PARALLEL_DOMAINS.read_value(|raw| parse(raw, check_cap)),
+            dynamic_tables: RENDER_PARALLEL_DYNAMIC_TABLES.read_value(|raw| parse(raw, master)),
+            indirect_run: RENDER_PARALLEL_INDIRECT_RUN.read_value(|raw| parse(raw, master)),
         }
     })
 }

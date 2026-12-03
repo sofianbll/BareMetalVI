@@ -359,6 +359,10 @@ super::switches! {
         "check compares draw plans; 1 encodes eligible render spans in parallel (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
     RENDER_PARALLEL_DOMAINS: Enum = "off", Gpu, Experimental, Value,
         "check observes which submissions need a copy-back acknowledgment (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_DYNAMIC_TABLES: Enum = "off", Gpu, Experimental, Value,
+        "check compares descriptor recipes; 1 reuses exact-record hits (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
+    RENDER_PARALLEL_INDIRECT_RUN: Enum = "off", Gpu, Experimental, Value,
+        "check compares indirect addresses; 1 uses proven linear runs (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
     RENDER_PARALLEL_PREP: Enum = "off", Gpu, Experimental, Value,
         "check compares root arguments prepared on helpers (#23, expires 2026-12-17)", requires RENDER_PARALLEL;
     RENDER_PARALLEL_WORKER: Enum = "off", Metal, Experimental, Value,
