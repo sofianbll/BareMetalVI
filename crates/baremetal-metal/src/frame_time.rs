@@ -217,6 +217,7 @@ metrics! {
     ParallelPrepChecked => ("par_prep_checked", Count),
     ParallelPrepDiff => ("par_prep_diff", Count),
     ParallelPrepRefused => ("par_prep_refused", Count),
+    ParallelRenderCandidate => ("par_render_candidate", Count),
     ParallelRenderEncoded => ("par_render_encoded", Count),
     WaterPieces => ("water_pieces", Count),
     WaterPiecesHit => ("water_pieces_hit", Count),

@@ -16,6 +16,8 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
+mod parallel_render;
+mod parallel_submit;
 mod ready_packet;
 mod sealed_heap;
 pub use sealed_heap::SealedHeap;
@@ -2657,7 +2659,7 @@ impl GraphicsBackend for Metal {
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         _needs_work_mark: bool,
-        _parallel: Option<ParallelRenderProof>,
+        parallel: Option<ParallelRenderProof>,
     ) -> Result<(), SubmitFailure> {
         use baremetal_core::switches::render_parallel::{Mode, config};
         use ready_packet::CopyCheck;
@@ -2673,10 +2675,21 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        self.submit_passes(queue, work)
+        self.submit_passes_with_proof(queue, work, parallel)
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        self.submit_passes_with_proof(queue, work, None)
+    }
+}
+
+impl Metal {
+    fn submit_passes_with_proof(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        parallel: Option<ParallelRenderProof>,
+    ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         self.let_go_of_done();
@@ -2730,6 +2743,7 @@ impl GraphicsBackend for Metal {
             std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
         });
         let set_on_queue = queue.1.get();
+        let prior_order = parallel.map(|_| queue.3.get());
         let order = set_on_queue.then(|| {
             let n = queue.3.get();
             queue.3.set(n + 1);
@@ -2864,7 +2878,25 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    if fold_clears
+                    let mut children_encoded = false;
+                    if let Some(proof) = parallel {
+                        frame_time::count(Metric::ParallelRenderCandidate, 1);
+                        match parallel_submit::encode_isolated(self, &cb, work, proof) {
+                            Ok(encoded) => children_encoded = encoded,
+                            Err(error) => {
+                                // The isolated parent may have recorded load/store. Abandon the
+                                // buffer, and undo only this buffer's reserved queue-order value.
+                                if let Some(prior_order) = prior_order {
+                                    queue.3.set(prior_order);
+                                }
+                                return Err(SubmitFailure::uncommitted(error));
+                            }
+                        }
+                    }
+                    if children_encoded {
+                        frame_time::count(Metric::ParallelRenderEncoded, 1);
+                        Ok(())
+                    } else if fold_clears
                         && rp.draws.is_empty()
                         && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
                         && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
