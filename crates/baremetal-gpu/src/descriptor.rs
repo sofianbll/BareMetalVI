@@ -1321,6 +1321,84 @@ pub(crate) fn image_words(
 #[cfg(test)]
 pub(crate) mod tests {
     #[cfg(target_os = "macos")]
+    #[test]
+    fn plain_buffers_follow_record_bytes_and_generation_until_evicted() {
+        use super::{View, forget, record, view_records};
+        use crate::native::dynamic_tables::CAPACITY;
+        use baremetal_core::switches::{RENDER_PARALLEL, RENDER_PARALLEL_DYNAMIC_TABLES};
+
+        const CHILD: &str = "TEST_PLAIN_BUFFER_RECORDS";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["off", "check", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "descriptor::tests::plain_buffers_follow_record_bytes_and_generation_until_evicted",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, mode)
+                    .env(RENDER_PARALLEL.name, "1")
+                    .env(RENDER_PARALLEL_DYNAMIC_TABLES.name, mode)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{mode}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let enabled = mode != "off";
+        let mut slot = [0u8; 32];
+        let bytes = |slot: &[u8; 32]| -> [u8; 12] { slot[..12].try_into().unwrap() };
+        let addr = |slot: &[u8; 32]| view_records().plain_buffer(bytes(slot)).map(|p| p.addr);
+
+        let resource = 0x7777_0000;
+        record(slot.as_mut_ptr() as u64, View::Shader(resource, None));
+        let old = slot;
+        assert_eq!(addr(&old), None);
+        forget(resource);
+
+        let a = View::Constant(0x1_0000_1000, 256);
+        record(slot.as_mut_ptr() as u64, a.clone());
+        assert_eq!(slot[4..8], old[4..8], "same interned index");
+        assert_ne!(slot[8..12], old[8..12], "new generation");
+        assert_eq!(addr(&old), None);
+        let mut copy = slot; // Raw copy without the descriptor API.
+        assert_eq!(addr(&copy), enabled.then_some(0x1_0000_1000));
+        let mut foreign = copy;
+        foreign[0] ^= 1;
+        assert_eq!(addr(&foreign), None);
+        assert_eq!(addr(&[0; 32]), None);
+        let mut alias = [0; 32];
+        record(alias.as_mut_ptr() as u64, a);
+        assert_eq!(bytes(&copy), bytes(&alias));
+
+        let b = View::Constant(0x1_0000_2000, 64);
+        record(slot.as_mut_ptr() as u64, b);
+        assert_eq!(addr(&copy), enabled.then_some(0x1_0000_1000), "copy keeps A");
+        copy.copy_from_slice(&slot);
+        assert_eq!(
+            addr(&copy),
+            enabled.then_some(0x1_0000_2000),
+            "rewritten copy now names B"
+        );
+        if enabled {
+            for i in 1..CAPACITY {
+                record(
+                    slot.as_mut_ptr() as u64,
+                    View::Constant(0x2_0000_0000 + 256 * i as u64, 256),
+                );
+            }
+            assert_eq!(addr(&alias), None, "A's cache place was reused");
+            assert!(view_records().get(bytes(&alias)).is_ok(), "A still decodes on a miss");
+            assert_eq!(addr(&copy), Some(0x1_0000_2000), "B's cache place was not reused");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn placed_test_process(test: &str, value: Option<&str>, phase: &str) -> String {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         let switch = baremetal_core::switches::GPU_COMPACT_PLACED_INDEX;
