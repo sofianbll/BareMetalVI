@@ -181,14 +181,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
-        let mut check = Check::default();
         if self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
             || super::super::silent::on()
         {
-            return check;
+            return Check::default();
         }
+        if let Some(reuse) = &self.descriptor_reuse {
+            self.batch_tables_impl::<true>(lists, Some(&mut reuse.borrow_mut()))
+        } else {
+            self.batch_tables_impl::<false>(lists, None)
+        }
+    }
+
+    fn batch_tables_impl<const TRACE_REUSE: bool>(&self, lists: &[&NativeList<B>], mut reuse: Option<&mut Reuse>) -> Check {
+        let mut check = Check::default();
+        let mut observations = Vec::new();
         #[cfg(target_os = "macos")]
         let _remirror = Timer::new(Metric::Remirror);
         let dependencies = self.batch_dependencies();
@@ -258,11 +267,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
+                observations.clear();
                 self.classify_changes(heap, span, dependencies, &mut quick, |index| {
                     // SAFETY: records_readable covers the whole heap, including this slot.
                     unsafe { record_loaded(heap.start + index as u64 * step) }
+                }, |index, record, skipped| {
+                    if TRACE_REUSE {
+                        reuse.as_deref_mut().unwrap().classify(
+                            (heap.reuse_nonce, index), record, dependencies, skipped, &mut observations,
+                        );
+                    }
                 });
-                for &(index, record, kind) in &quick {
+                for (i, &(index, record, kind)) in quick.iter().enumerate() {
                     // This slot may still hold a promoted Metal view when its table is used.
                     // Read the record then, so a late rewrite can remove the view in order.
                     if typed.binary_search(&index).is_ok() {
@@ -278,6 +294,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut check,
                     ) {
                         blocked.push(index..index + 1);
+                    } else if TRACE_REUSE && !checking {
+                        reuse.as_deref_mut().unwrap().finish(observations[i], kind.reuse_path());
                     }
                 }
             }

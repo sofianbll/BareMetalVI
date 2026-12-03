@@ -2072,6 +2072,7 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
     pass_present(resource);
     let mut records = None;
     let shown = with_title(|t| {
+        t.host.report_descriptor_reuse();
         super::ic_trace::present(t);
         records = super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);

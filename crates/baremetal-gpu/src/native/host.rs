@@ -245,6 +245,16 @@ enum Quick {
     Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
 }
 
+impl Quick {
+    fn reuse_path(self) -> ReusePath {
+        match self {
+            Self::Buffer { .. } => ReusePath::Buffer,
+            Self::Nothing { .. } => ReusePath::Other,
+            Self::General => ReusePath::General,
+        }
+    }
+}
+
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nothing {
@@ -275,6 +285,9 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[path = "descriptor_reuse.rs"]
+mod descriptor_reuse;
+use descriptor_reuse::{Path as ReusePath, Reuse};
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "span_pruning.rs"]
@@ -307,6 +320,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     prep_scope: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
+    descriptor_reuse: Option<RefCell<Reuse>>,
+    reuse_nonce: Cell<u64>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -803,6 +818,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
+            descriptor_reuse: Reuse::configured().map(RefCell::new),
+            reuse_nonce: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
@@ -2396,6 +2413,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let heap = Rc::new(NativeHeap {
             heap: self.backend.create_heap(kind, entries)?,
+            reuse_nonce: self.next_reuse_nonce(),
             kind,
             start,
             count,
@@ -2496,9 +2514,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.clean_tables.invalidate(start, 0, usize::MAX);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
-            if h.start == start { h.records.set(super::list::Records::Released); }
+            if h.start == start {
+                h.records.set(super::list::Records::Released);
+                if let Some(reuse) = &self.descriptor_reuse { reuse.borrow_mut().forget(h.reuse_nonce); }
+            }
             h.start != start
         });
+    }
+
+    fn next_reuse_nonce(&self) -> u64 {
+        let nonce = self.reuse_nonce.get().checked_add(1).expect("heap nonce overflow");
+        self.reuse_nonce.set(nonce);
+        nonce
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn report_descriptor_reuse(&self) {
+        if let Some(reuse) = &self.descriptor_reuse { reuse.borrow_mut().present(); }
     }
 
     /// The title released resource object `key`: later views naming it decode to nothing.
@@ -3085,6 +3117,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         record_of: impl Fn(usize) -> [u8; 12],
+        mut observed: impl FnMut(usize, [u8; 12], bool),
     ) {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
@@ -3100,10 +3133,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 None => same_record(&record, &[0; 12]),
             };
-            if !current
-                && pending.get(&index)
-                    != Some(&(record, dependencies.memory, dependencies.resources))
-            {
+            let skipped = current || pending.get(&index)
+                == Some(&(record, dependencies.memory, dependencies.resources));
+            observed(index, record, skipped);
+            if !skipped {
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 quick.push((index, record, Self::classify(views.get(record), &resources)));
             }
@@ -3681,6 +3714,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         batch: Option<&descriptor_batch::Check>,
     ) {
+        if let Some(reuse) = &self.descriptor_reuse {
+            self.remirror_tables_impl::<true>(root, binding, batch, Some(&mut reuse.borrow_mut()));
+        } else {
+            self.remirror_tables_impl::<false>(root, binding, batch, None);
+        }
+    }
+
+    fn remirror_tables_impl<const TRACE_REUSE: bool>(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        batch: Option<&descriptor_batch::Check>,
+        mut reuse: Option<&mut Reuse>,
+    ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -3688,6 +3735,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
+        let mut observations = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -3773,6 +3821,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::silent::used("table-view", program, slot as u32);
                 }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
+                let reuse_path = if TRACE_REUSE && quick_done.is_some() {
+                    kind.reuse_path()
+                } else {
+                    ReusePath::General
+                };
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
                 // shortcut: views of resources the host has not realized yet are not made here
@@ -3812,6 +3865,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if trace && !read {
                     super::descriptor_trace::attempted_unread(&h.unread, index, Self::trace_reference(h, index));
                 }
+                reuse_path
             };
             // Every record of the table checked and, if changed, classified in one pass: the
             // stamps, the pending retries and the resources borrowed once, and one lock of the
@@ -3824,18 +3878,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if whole && self.quick_mirrors(h) {
                 let mut quick = self.quick.take();
                 quick.clear();
+                observations.clear();
                 let classified = self.resources_epoch.get();
+                let observe = |index, record, skipped| {
+                    if TRACE_REUSE {
+                        // The pass already knows these epochs; no extra lookups of resource versions.
+                        reuse.as_deref_mut().unwrap().classify(
+                            (h.reuse_nonce, index), record, dependencies, skipped, &mut observations,
+                        );
+                    }
+                };
                 if let Some(batch) = batch
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
-                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
+                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, |i| record_of(i).0, observe);
                 } else {
-                    self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
+                    self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0, observe);
                 }
                 exact_from = end;
-                for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, true, kind, classified);
+                for (i, &(index, record, kind)) in quick.iter().enumerate() {
+                    let path = mirror_entry(index, record, true, kind, classified);
+                    if TRACE_REUSE { reuse.as_deref_mut().unwrap().finish(observations[i], path); }
                     if self.resources_epoch.get() != classified {
                         exact_from = index + 1;
                         break;
@@ -3851,13 +3915,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 reads_failed += u64::from(!read);
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
-                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                let skipped = (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
-                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
-                {
-                    continue;
+                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen));
+                if TRACE_REUSE && read {
+                    let reuse = reuse.as_deref_mut().unwrap();
+                    let deps = table_clean::Dependencies { resources: res_gen, spans: self.spans_made.get(), ..dependencies };
+                    let class = reuse.observe((h.reuse_nonce, index), record, deps);
+                    reuse.finish(class, if skipped { ReusePath::Skipped } else { ReusePath::General });
                 }
-                mirror_entry(index, record, read, Quick::General, res_gen);
+                if !skipped { mirror_entry(index, record, read, Quick::General, res_gen); }
             }
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
@@ -4391,6 +4458,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let heap = Rc::new(NativeHeap {
             heap: self.backend.create_heap(HeapKind::Resource, Self::resource_entries(0))?,
+            reuse_nonce: self.next_reuse_nonce(),
             kind: HeapKind::Resource,
             start: 0,
             count: 0,

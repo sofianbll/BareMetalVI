@@ -142,6 +142,7 @@ impl PendingTyped {
 /// A heap the title wrote views into: `start` is its descriptor memory (title addresses).
 pub struct NativeHeap<B: GraphicsBackend> {
     pub heap: B::Heap,
+    pub(super) reuse_nonce: u64,
     pub kind: HeapKind,
     pub start: u64,
     pub count: usize,
